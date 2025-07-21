@@ -209,3 +209,8 @@ __marimo__/
 
 # Connections
 connections.toml
+
+
+# local outputs
+output/*.parquet
+output/*.csv
