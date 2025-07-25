@@ -214,3 +214,8 @@ connections.toml
 # local outputs
 output/*.parquet
 output/*.csv
+output/*.json
+output/*.png
+
+# test scripts
+test_embeddings.py

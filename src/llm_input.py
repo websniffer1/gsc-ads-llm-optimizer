@@ -16,5 +16,6 @@ for cluster_id, group in df.groupby("cluster_id"):
 
 summary_df = pd.DataFrame(summary)
 summary_df.to_json("output/cluster_summaries.json", orient="records", indent=2)
+summary_df.to_csv("output/cluster_summaries.csv", orient="records", indent=2)
 
 print("Cluster summaries exported for LLM input.")

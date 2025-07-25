@@ -3,57 +3,46 @@ import json
 import re
 import pandas as pd
 from tqdm import tqdm
-import google.generativeai as genai
-import anthropic
+from pathlib import Path
+
+from langchain_core.messages import HumanMessage
+from langchain_anthropic import ChatAnthropic
+from langchain_google_genai import ChatGoogleGenerativeAI
 
 # --------------------------
-# Load API keys
+# Load API keys from connections.toml
 # --------------------------
-try:
-    from config import GEMINI_API_KEY, CLAUDE_API_KEY
-except ImportError:
-    GEMINI_API_KEY = None
-    CLAUDE_API_KEY = None
-
-gemini_key = os.getenv("GOOGLE_API_KEY") or GEMINI_API_KEY
-claude_key = os.getenv("CLAUDE_API_KEY") or CLAUDE_API_KEY
-
-if not gemini_key and not claude_key:
-    raise RuntimeError(
-        "No Gemini or Claude API key found. "
-        "Set GOOGLE_API_KEY / CLAUDE_API_KEY env vars or define them in config.py."
+def load_api_keys():
+    import toml
+    config_path = Path(__file__).parent.parent / "connections.toml"
+    if not config_path.exists():
+        raise FileNotFoundError(f"{config_path} not found.")
+    config = toml.load(config_path)
+    return (
+        config.get("claude", {}).get("api_key"),     # match your key name
+        config.get("gemini", {}).get("api_key2")     # match your key name
     )
 
-# --------------------------
-# Configure APIs
-# --------------------------
-gemini_model = None
-if gemini_key:
-    genai.configure(api_key=gemini_key)
-    gemini_model = genai.GenerativeModel(
-        "models/gemini-1.5-flash",
-        generation_config={
-            "temperature": 0.7,
-            "response_mime_type": "application/json"
-        }
-    )
-
-claude_client = None
-if claude_key:
-    claude_client = anthropic.Anthropic(api_key=claude_key)
+claude_key, gemini_key = load_api_keys()
 
 # --------------------------
-# Load cluster summaries
+# Load clustered queries (actual text, not counts!)
 # --------------------------
 df = pd.read_parquet("output/query_clusters.parquet")
-clusters = df.groupby("cluster_id")["normalized_query"].apply(lambda x: x.value_counts().tolist())
+clusters = df.groupby("cluster_id")["normalized_query"].apply(lambda x: x.tolist())
+
+# --------------------------
+# Clean and limit queries per cluster
+# --------------------------
+def clean_queries(queries, max_queries=25):
+    unique_cleaned = list(dict.fromkeys(q.strip().lower() for q in queries if q.strip()))
+    return unique_cleaned[:max_queries]
 
 # --------------------------
 # Prompt Builder
 # --------------------------
-def build_prompt(queries, max_queries=25):
-    limited_queries = queries[:max_queries]
-    formatted_queries = "\n".join(f"- {q}" for q in limited_queries)
+def build_prompt(queries):
+    formatted_queries = "\n".join(f"- {q}" for q in queries)
     return f"""You are a paid search marketing expert.
 
 Your job is to group the following related search queries into a Google Ads ad group. 
@@ -70,7 +59,7 @@ Respond ONLY with a JSON object in this exact format:
   "negatives": ["string1", "string2"]
 }}
 
- Do NOT return placeholder or filler content. 
+Do NOT return placeholder or filler content. 
 If the search queries are low quality, spammy, or irrelevant, return:
 
 {{
@@ -81,7 +70,7 @@ If the search queries are low quality, spammy, or irrelevant, return:
 }}"""
 
 # --------------------------
-# Extract JSON
+# JSON Extractor
 # --------------------------
 def extract_json(text: str):
     match = re.search(r"\{.*\}", text, re.DOTALL)
@@ -93,47 +82,47 @@ def extract_json(text: str):
     return None
 
 # --------------------------
-# Claude call
+# Initialize Claude + Gemini models
 # --------------------------
-def call_claude(prompt: str):
-    if not claude_client:
-        return None
-    try:
-        response = claude_client.messages.create(
-            model="claude-3-haiku-20240307",
-            max_tokens=1024,
-            temperature=0.7,
-            messages=[{"role": "user", "content": prompt}]
-        )
-        text_out = response.content[0].text if response.content else ""
-        return extract_json(text_out)
-    except Exception as e:
-        print("Claude failed:", e)
-        return None
+claude_model = ChatAnthropic(
+    model="claude-3-haiku-20240307",
+    anthropic_api_key=claude_key
+) if claude_key else None
+
+gemini_model = ChatGoogleGenerativeAI(
+    model="gemini-pro",
+    google_api_key=gemini_key
+) if gemini_key else None
 
 # --------------------------
-# Gemini call
+# Model Call Logic (Claude primary, Gemini fallback)
 # --------------------------
-def call_gemini(prompt: str):
-    if not gemini_model:
-        return None
-    try:
-        response = gemini_model.generate_content(prompt)
-        return extract_json(response.text.strip())
-    except Exception as e:
-        print("Gemini failed:", e)
-        return None
+def call_model(prompt: str):
+    message = HumanMessage(content=prompt)
+
+    if claude_model:
+        try:
+            response = claude_model.invoke([message])
+            return extract_json(response.content)
+        except Exception as e:
+            print("Claude failed:", e)
+
+    if gemini_model:
+        try:
+            response = gemini_model.invoke([message])
+            return extract_json(response.content)
+        except Exception as e:
+            print("Gemini failed:", e)
+
+    return None
 
 # --------------------------
-# Generate LLM outputs
+# Generate and Save Outputs
 # --------------------------
 outputs = []
 for cluster_id, queries in tqdm(clusters.items(), desc="Generating ad copy"):
-    prompt = build_prompt(queries)
-
-    result = call_claude(prompt) or call_gemini(prompt)
-
-    # Validate meaningful output
+    prompt = build_prompt(clean_queries(queries))
+    result = call_model(prompt)
     if result and isinstance(result, dict) and result.get("ad_group_name"):
         result["cluster_id"] = cluster_id
         outputs.append(result)
@@ -141,7 +130,7 @@ for cluster_id, queries in tqdm(clusters.items(), desc="Generating ad copy"):
         print(f"Skipped empty or invalid result for cluster {cluster_id}")
 
 # --------------------------
-# Save outputs
+# Save results to file
 # --------------------------
 if outputs:
     output_df = pd.DataFrame(outputs)

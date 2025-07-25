@@ -110,7 +110,7 @@ Dedicated Snowflake tables store raw GSC and Google Ads data, preserving origina
 
 - Embeddings are stored alongside processed data, potentially in Snowflake.
 
-### 5. LLM for Trend Interpretation & Anomaly Detection (`src/llm_analysis.py`)
+### 5. LLM for Trend Interpretation & Anomaly Detection (`src/llm_cluster_trend_analysis.py`)
 
 - Feeds preprocessed query data and embeddings to an LLM (Claude/Gemini with fallback).
 
@@ -149,6 +149,84 @@ Dedicated Snowflake tables store raw GSC and Google Ads data, preserving origina
 - Continuously tracks the performance of implemented changes.
 
 - New performance data is fed back into the system, enabling iterative refinement and continuous optimization.
+
+## Project Milestones / Ticket Mapping
+
+### Completed Milestones
+
+#### Business Logic Clarification & System Refinement
+- Define performance level thresholds
+
+- Clarify low-volume query exclusion criteria
+
+- Define historical vs. brand average methodology
+
+- Document seasonal factors
+
+- Create system operation documentation
+
+- Align system logic with business requirements
+
+#### Google Ads Data Pipeline & Historical Analysis Setup
+- Pull CTR, ROAS, CPC, conversions
+
+- Calculate historical baselines (30–90 days)
+
+- Aggregate data at brand, product, ad group level
+
+- Test pipeline with sample ad groups
+
+#### Performance Comparison Analysis Engine
+- Deviation calculations from baseline
+
+- Average performance benchmarks
+
+- Statistical testing for significance
+
+- Time-based trend analysis
+
+- Alerting for low-volume outliers
+
+- Scoring methodology
+
+- End-to-end testing with mock data
+
+#### Gemini LLM Integration for Query Analysis
+- Gemini API integration
+
+- Prompt design for recommendations
+
+- Generate LLM-based performance explanations
+
+- Validate recommendation logic
+
+- Handle API errors & retries
+
+- Test LLM on sample queries
+
+- Optimize prompt engineering for ecommerce
+
+### In Progress
+
+#### Ad Group Optimization & Semantic Analysis
+- Semantic similarity clustering
+
+- Cluster-level performance evaluation
+
+- Ad group recommendation engine logic (in progress)
+
+- Validate with test campaigns (TBD)
+
+#### Weekly Reporting System
+- Weekly report template
+
+- Automated generation system
+
+- Include LLM explanations in report
+
+- Report delivery via email/dashboard
+
+- Final testing with live performance data
 
 ## Getting Started
 
