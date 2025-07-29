@@ -1,4 +1,5 @@
 import snowflake.connector
+from pathlib import Path
 from config import SNOWFLAKE_USER, SNOWFLAKE_PASSWORD, SNOWFLAKE_ACCOUNT, SNOWFLAKE_WAREHOUSE, SNOWFLAKE_DATABASE, SNOWFLAKE_SCHEMA
 import pandas as pd
 
@@ -46,9 +47,18 @@ def fetch_data(query: str) -> pd.DataFrame:
 
 
 if __name__ == "__main__":
-    # Step 1: Run SQL to refresh the joined table/view
-    run_sql_file("sql/join_gsc_ads.sql")
+    # Run SQL to refresh the joined table/view
+    #run_sql_file("sql/join_gsc_ads.sql")
 
-    # Step 2: Fetch the result into a DataFrame
-    df = fetch_data("SELECT * FROM CORE.SANDBOX.JOINED_GSC_ADS") 
-    print(df.head())  # for quick inspection
+    # Fetch latest data from Snowflake
+    df = fetch_data("SELECT * FROM CORE.SANDBOX.JOINED_GSC_ADS")
+    print(f"Rows fetched: {len(df)}")
+
+    # Create output directory if it doesn't exist
+    output_dir = Path("output")
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    # Save as Parquet and CSV
+    df.to_parquet(output_dir / "full_joined_ads_data.parquet", index=False)
+    df.to_csv(output_dir / "full_joined_ads_data.csv", index=False)
+    print("Saved to output/full_joined_ads_data.{parquet,csv}")

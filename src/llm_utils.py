@@ -54,7 +54,8 @@ def analyze_trends(
                             messages=[{"role": "user", "content": prompt}]
                         )
                         return response.content[0].text.strip()
-                    except anthropic.OverloadedError:
+                    except Exception as e:
+                        print(f"[WARNING] Claude retry {attempt+1} failed: {e}")
                         time.sleep(2 ** attempt)
                         continue
             except Exception as e:
@@ -64,8 +65,17 @@ def analyze_trends(
             try:
                 genai.configure(api_key=gemini_key)
                 gemini = genai.GenerativeModel(gemini_model)
-                response = gemini.generate_content(prompt)
-                return response.text.strip()
+                for attempt in range(3):
+                    try:
+                        response = gemini.generate_content(prompt)
+                        return response.text.strip()
+                    except Exception as e:
+                        print(f"[WARNING] Gemini retry {attempt+1} failed: {e}")
+                        if "quota" in str(e).lower() or "429" in str(e):
+                            print("[INFO] Hit Gemini quota. Sleeping 30s...")
+                            time.sleep(30)
+                        else:
+                            time.sleep(2 ** attempt)
             except Exception as e:
                 print(f"[ERROR] Gemini failed: {e}")
 

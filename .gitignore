@@ -219,3 +219,4 @@ output/*.png
 
 # test scripts
 test_embeddings.py
+test.py
