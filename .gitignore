@@ -216,7 +216,10 @@ output/*.parquet
 output/*.csv
 output/*.json
 output/*.png
+faiss_index/index.faiss
+faiss_index/index.pkl
 
 # test scripts
 test_embeddings.py
 test.py
+
