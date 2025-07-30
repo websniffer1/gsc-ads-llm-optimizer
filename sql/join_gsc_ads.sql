@@ -42,7 +42,9 @@ ads_agg AS (
         a.date,
         ag.adgroup,
         c.campaign_name,
-        LOWER(SPLIT_PART(c.campaign_name, ' | ', 2)) AS brand_code,
+        CASE 
+         WHEN c.campaign_name = 'BW | Search | Creatine' THEN 'ee'
+         ELSE LOWER(SPLIT_PART(c.campaign_name, ' | ', 2)) END AS brand_code,
         NULL AS gsc_clicks,
         NULL AS gsc_impressions,
         NULL AS gsc_ctr,
@@ -145,5 +147,3 @@ LEFT JOIN
     AND u.brand_code = b.brand_code 
 ORDER BY
     u.date DESC;
-
-

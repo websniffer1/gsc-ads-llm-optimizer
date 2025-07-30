@@ -13,7 +13,7 @@ embedding_cols = [col for col in df.columns if col.startswith("emb_")]
 X = df[embedding_cols].values
 
 # === Run KMeans ===
-n_clusters = 10  # You can adjust based on experimentation
+n_clusters = 6  # You can adjust based on experimentation
 kmeans = KMeans(n_clusters=n_clusters, random_state=42, n_init=20)
 cluster_labels = kmeans.fit_predict(X)
 

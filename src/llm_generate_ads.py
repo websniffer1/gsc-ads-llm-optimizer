@@ -26,24 +26,31 @@ def load_api_keys():
 claude_key, gemini_key = load_api_keys()
 
 # --------------------------
-# Load data with performance metrics
+# Load cluster + performance data
 # --------------------------
 df = pd.read_parquet("output/query_clusters_enriched.parquet")
 
-# Optional: Load performance data (CTR, ROAS) per cluster_id if not already in df
-# performance_df = pd.read_parquet("output/performance_metrics.parquet")
-# df = df.merge(performance_df, on=["cluster_id"], how="left")
+# Load performance flags and join
+perf_df = pd.read_parquet("output/performance_analysis.parquet")
+perf_df = (
+    perf_df[["brand_code", "source", "ctr_flag", "roas_flag"]]
+    .drop_duplicates(subset=["brand_code", "source"])
+)
+df = df.merge(perf_df, on=["brand_code", "source"], how="left")
+
+print("Merged shape:", df.shape)
+print("Missing flags:", df[['ctr_flag', 'roas_flag']].isna().sum())
+
 
 # Rename performance metric columns if needed
 if "ADS_CTR" in df.columns and "ADS_ROAS" in df.columns:
     df = df.rename(columns={"ADS_CTR": "ctr", "ADS_ROAS": "roas"})
 
 # Validate required columns
-required = {"cluster_id", "normalized_query", "brand_code", "ctr", "roas"}
+required = {"cluster_id", "normalized_query", "brand_code", "ctr", "roas", "ctr_flag", "roas_flag"}
 missing = required - set(df.columns)
 if missing:
     raise ValueError(f"Missing required columns: {missing}")
-
 
 clusters = df.groupby("cluster_id")
 
@@ -66,11 +73,13 @@ def get_brand_tone(brand_code):
     }.get(brand_code.lower(), "professional and clear")
 
 # --------------------------
-# Prompt Builder
+# Prompt Builder (updated)
 # --------------------------
-def build_prompt(queries, brand_code, ctr, roas):
+def build_prompt(queries, brand_code, ctr, roas, ctr_flag=None, roas_flag=None):
     formatted_queries = "\n".join(f"- {q}" for q in queries)
     tone = get_brand_tone(brand_code)
+    perf_flag_summary = f"CTR is {ctr_flag if pd.notna(ctr_flag) else 'unknown'}, ROAS is {roas_flag if pd.notna(roas_flag) else 'unknown'}."
+
     return f"""
 You are a Google Ads expert creating ad copy for a health & wellness brand. Use past ad performance to improve results.
 
@@ -79,6 +88,7 @@ Focus on queries related to the brand "{brand_code.upper()}".
 Historical Performance:
 - CTR: {ctr:.2f}%
 - ROAS: {roas:.2f}
+- Flags: {perf_flag_summary}
 
 Brand Voice: {tone}
 
@@ -155,15 +165,22 @@ for cluster_id, group in tqdm(clusters, desc="Generating ad copy"):
     brand_code = group["brand_code"].iloc[0]
     ctr = group["ctr"].mean()
     roas = group["roas"].mean()
+    ctr_flag = group["ctr_flag"].dropna().iloc[0] if "ctr_flag" in group else "unknown"
+    roas_flag = group["roas_flag"].dropna().iloc[0] if "roas_flag" in group else "unknown"
 
-    prompt = build_prompt(queries, brand_code, ctr, roas)
+
+    prompt = build_prompt(queries, brand_code, ctr, roas, ctr_flag, roas_flag)
     result = call_model(prompt)
 
     if result and isinstance(result, dict) and result.get("ad_group_name"):
-        result["cluster_id"] = cluster_id
-        result["brand_code"] = brand_code
-        result["ctr"] = ctr
-        result["roas"] = roas
+        result.update({
+            "cluster_id": cluster_id,
+            "brand_code": brand_code,
+            "ctr": ctr,
+            "roas": roas,
+            "ctr_flag": ctr_flag,
+            "roas_flag": roas_flag
+        })
         outputs.append(result)
     else:
         print(f"Skipped cluster {cluster_id}: Invalid response")
@@ -173,8 +190,15 @@ for cluster_id, group in tqdm(clusters, desc="Generating ad copy"):
 # --------------------------
 if outputs:
     output_df = pd.DataFrame(outputs)
+    os.makedirs("output", exist_ok=True)
     output_df.to_parquet("output/llm_ad_recommendations.parquet", index=False)
     output_df.to_csv("output/llm_ad_recommendations.csv", index=False)
     print("Ad recommendations saved.")
 else:
     print("No valid recommendations generated.")
+
+# Check which brand/source combos are missing flags
+missing_flags = df[df["ctr_flag"].isna() | df["roas_flag"].isna()]
+print("Missing flags (brand_code + source):")
+print(missing_flags[["brand_code", "source"]].drop_duplicates())
+
