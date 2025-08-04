@@ -4,36 +4,40 @@ from sklearn.cluster import KMeans
 from pathlib import Path
 from collections import Counter
 
-# === Load Embeddings ===
-embedding_file = Path("output/query_embeddings_with_source.parquet")
-df = pd.read_parquet(embedding_file)
+def cluster_queries(df: pd.DataFrame, n_clusters: int = 6) -> pd.DataFrame:
+    assert "emb_0" in df.columns, "Expected precomputed embeddings. Did you forget to run generate_embeddings.py?"
+    """Cluster search queries based on embedding columns and return labeled DataFrame."""
 
-# === Extract embedding columns ===
-embedding_cols = [col for col in df.columns if col.startswith("emb_")]
-X = df[embedding_cols].values
+    embedding_cols = [col for col in df.columns if col.startswith("emb_")]
+    if not embedding_cols:
+        raise ValueError("No embedding columns found (expected columns starting with 'emb_').")
 
-# === Run KMeans ===
-n_clusters = 6  # You can adjust based on experimentation
-kmeans = KMeans(n_clusters=n_clusters, random_state=42, n_init=20)
-cluster_labels = kmeans.fit_predict(X)
+    X = df[embedding_cols].values
 
-# === Attach cluster info ===
-df["cluster_id"] = cluster_labels
+    kmeans = KMeans(n_clusters=n_clusters, random_state=42, n_init=20)
+    cluster_labels = kmeans.fit_predict(X)
 
-# === Save cluster centroids ===
-centroid_df = pd.DataFrame(kmeans.cluster_centers_, columns=embedding_cols)
-centroid_df["cluster_id"] = range(n_clusters)
-centroid_df.to_parquet("output/cluster_centroids.parquet", index=False)
+    df = df.copy()
+    df["cluster_id"] = cluster_labels
 
-# === Save clustered queries with metadata ===
-df.to_parquet("output/query_clusters.parquet", index=False)
+    # Save centroids for inspection
+    centroid_df = pd.DataFrame(kmeans.cluster_centers_, columns=embedding_cols)
+    centroid_df["cluster_id"] = range(n_clusters)
+    centroid_df.to_parquet("output/cluster_centroids.parquet", index=False)
 
-# === Log cluster distribution ===
-cluster_counts = Counter(cluster_labels)
-print(f"\nCluster sizes: {dict(cluster_counts)}")
+    # Log cluster sizes
+    cluster_counts = Counter(cluster_labels)
+    print(f"\nCluster sizes: {dict(cluster_counts)}")
+    if set(range(n_clusters)) - set(cluster_counts.keys()):
+        print("Warning: Some clusters are empty.")
+    else:
+        print("All clusters populated.")
 
-missing_clusters = set(range(n_clusters)) - set(cluster_counts.keys())
-if missing_clusters:
-    print(f"Warning: Empty clusters: {missing_clusters}")
-else:
-    print("All clusters populated.")
+    return df
+
+# Optional: Keep script runnable standalone
+if __name__ == "__main__":
+    input_path = Path("output/query_embeddings_with_source.parquet")
+    df = pd.read_parquet(input_path)
+    clustered_df = cluster_queries(df)
+    clustered_df.to_parquet("output/query_clusters.parquet", index=False)

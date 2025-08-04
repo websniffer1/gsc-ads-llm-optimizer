@@ -4,6 +4,9 @@ import google.generativeai as genai
 from pathlib import Path
 import toml
 import sys
+import pandas as pd
+import os
+from datetime import datetime
 
 # --- Load API keys and providers ---
 CONFIG_PATH = Path(__file__).resolve().parent.parent / "connections.toml"
@@ -83,3 +86,32 @@ def analyze_trends(
             print(f"[WARNING] Provider {provider} not usable or not configured.")
 
     raise RuntimeError("All LLM providers failed.")
+
+def load_query_data(path: str) -> pd.DataFrame:
+    return pd.read_csv(path) if path.endswith(".csv") else pd.read_parquet(path)
+
+def save_final_ads(df: pd.DataFrame, path: str = "output/final_ads.parquet"):
+    """Save final ad recommendations with safe overwrite and fallback."""
+    Path("output").mkdir(exist_ok=True)
+
+    csv_path = path.replace(".parquet", ".csv")
+
+    try:
+        if os.path.exists(path):
+            os.remove(path)
+        df.to_parquet(path, index=False)
+    except Exception as e:
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        fallback_path = f"output/final_ads_{timestamp}.parquet"
+        print(f"[WARNING] Failed to write {path}. Saving as {fallback_path}")
+        df.to_parquet(fallback_path, index=False)
+
+    try:
+        if os.path.exists(csv_path):
+            os.remove(csv_path)
+        df.to_csv(csv_path, index=False)
+    except Exception as e:
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        fallback_csv = f"output/final_ads_{timestamp}.csv"
+        print(f"[WARNING] Failed to write {csv_path}. Saving as {fallback_csv}")
+        df.to_csv(fallback_csv, index=False)
