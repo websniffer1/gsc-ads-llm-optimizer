@@ -218,6 +218,10 @@ output/*.json
 output/*.png
 output/faiss_index/*.pkl
 output/faiss_index/*.faiss
+plots/*.png
+plots/*.json
+reports/*.html
+reports/*.json
 
 
 # test scripts

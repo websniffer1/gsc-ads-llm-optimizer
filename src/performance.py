@@ -1,322 +1,328 @@
-import pandas as pd
-import numpy as np
 import logging
-import snowflake.connector
 from pathlib import Path
+from typing import Tuple, Optional
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
-logger = logging.getLogger("LangGraphPipeline")
+import numpy as np
+import pandas as pd
 
-try:
-    from config import (
-        SNOWFLAKE_USER,
-        SNOWFLAKE_PASSWORD,
-        SNOWFLAKE_ACCOUNT,
-        SNOWFLAKE_WAREHOUSE,
-        SNOWFLAKE_DATABASE,
-        SNOWFLAKE_SCHEMA,
-    )
-except ImportError:
-    logger.error("Missing `config.py` with Snowflake credentials.")
-    raise
+logger = logging.getLogger(__name__)
 
-def fetch_data():
-    """Fetch data from Snowflake."""
-    conn = snowflake.connector.connect(
-        user=SNOWFLAKE_USER,
-        password=SNOWFLAKE_PASSWORD,
-        account=SNOWFLAKE_ACCOUNT,
-        warehouse=SNOWFLAKE_WAREHOUSE,
-        database=SNOWFLAKE_DATABASE,
-        schema=SNOWFLAKE_SCHEMA
-    )
-    query = "SELECT * FROM CORE.SANDBOX.JOINED_GSC_ADS"
-    df = pd.read_sql(query, conn)
-    conn.close()
-    df.columns = df.columns.str.lower()
+# -----------------------------------------------------------
+# Helpers
+# -----------------------------------------------------------
+
+def _coerce_numeric(df: pd.DataFrame, cols: list[str]) -> pd.DataFrame:
+    for c in cols:
+        if c in df.columns:
+            df[c] = pd.to_numeric(df[c], errors="coerce")
     return df
 
-def recalculate_flags_percentile(df):
-    """Recalculate flags using percentile approach."""
-    for brand in df['brand_code'].unique():
-        brand_mask = df['brand_code'] == brand
-        brand_data = df[brand_mask]
-        
-        # CTR flags
-        if 'ctr' in df.columns:
-            ctr_values = brand_data['ctr'][brand_data['ctr'] > 0]
-            if len(ctr_values) >= 3:
-                p33 = ctr_values.quantile(0.33)
-                p67 = ctr_values.quantile(0.67)
-                
-                df.loc[brand_mask & (df['ctr'] <= p33), 'ctr_flag'] = 'low'
-                df.loc[brand_mask & (df['ctr'] > p33) & (df['ctr'] <= p67), 'ctr_flag'] = 'medium'
-                df.loc[brand_mask & (df['ctr'] > p67), 'ctr_flag'] = 'high'
-            elif len(ctr_values) > 0:
-                # If less than 3 values, use median
-                median_ctr = ctr_values.median()
-                df.loc[brand_mask & (df['ctr'] < median_ctr), 'ctr_flag'] = 'low'
-                df.loc[brand_mask & (df['ctr'] >= median_ctr), 'ctr_flag'] = 'high'
-        
-        # ROAS flags
-        if 'roas' in df.columns:
-            roas_values = brand_data['roas'][brand_data['roas'] > 0]
-            if len(roas_values) >= 3:
-                p33 = roas_values.quantile(0.33)
-                p67 = roas_values.quantile(0.67)
-                
-                df.loc[brand_mask & (df['roas'] <= p33), 'roas_flag'] = 'low'
-                df.loc[brand_mask & (df['roas'] > p33) & (df['roas'] <= p67), 'roas_flag'] = 'medium'
-                df.loc[brand_mask & (df['roas'] > p67), 'roas_flag'] = 'high'
-            elif len(roas_values) > 0:
-                # If less than 3 values, use median
-                median_roas = roas_values.median()
-                df.loc[brand_mask & (df['roas'] < median_roas), 'roas_flag'] = 'low'
-                df.loc[brand_mask & (df['roas'] >= median_roas), 'roas_flag'] = 'high'
-    
+def _lower_str_cols(df: pd.DataFrame, cols: list[str]) -> pd.DataFrame:
+    for c in cols:
+        if c in df.columns:
+            df[c] = df[c].astype("string").str.lower()
     return df
 
-def compute_metrics(df):
-    """Compute CTR, ROAS lift, and performance tiers."""
-    df.columns = df.columns.str.lower()
+def _z_test_two_proportions(x1: float, n1: float, x2: float, n2: float) -> Tuple[float, float]:
+    """
+    Two-proportion z-test (pooled). Returns (z, p_two_tailed).
+    Guarded for zeros/NaNs.
+    """
+    try:
+        if any(v is None for v in [x1, n1, x2, n2]):
+            return np.nan, np.nan
+        if min(n1, n2) <= 0:
+            return np.nan, np.nan
+        p1 = x1 / n1
+        p2 = x2 / n2
+        p_pool = (x1 + x2) / (n1 + n2) if (n1 + n2) > 0 else np.nan
+        se = np.sqrt(p_pool * (1 - p_pool) * (1 / n1 + 1 / n2)) if p_pool == p_pool else np.nan
+        if se and se > 0:
+            z = (p1 - p2) / se
+            # two-tailed p from normal(0,1)
+            from math import erf, sqrt
+            # Phi(z) = 0.5 * (1 + erf(z / sqrt(2)))
+            Phi = 0.5 * (1 + erf(abs(z) / sqrt(2)))
+            p = 2 * (1 - Phi)
+            return float(z), float(p)
+    except Exception:
+        pass
+    return np.nan, np.nan
 
-    # Ensure numeric conversion for key columns
-    numeric_cols = ['ads_clicks', 'ads_impressions', 'ads_conversions', 'ads_cost_usd']
-    for col in numeric_cols:
-        if col in df.columns:
-            df[col] = pd.to_numeric(df[col], errors='coerce')
+def _safe_rate(num: float, den: float) -> float:
+    if den is None or den == 0:
+        return np.nan
+    return num / den
 
-    # Compute metrics
-    df['ctr'] = df['ads_clicks'] / df['ads_impressions'].replace(0, pd.NA)
-    df['roas'] = df['ads_conversions'] / df['ads_cost_usd'].replace(0, pd.NA)
+# -----------------------------------------------------------
+# Core computations (memory‑safe)
+# -----------------------------------------------------------
 
-    # Ensure required columns exist
-    required = ['brand_code', 'ctr', 'roas']
-    missing = [col for col in required if col not in df.columns]
-    if missing:
-        print("Available columns:", df.columns.tolist())
-        raise KeyError(f"Missing columns in compute_metrics: {missing}")
+def _pre_aggregate_raw(raw_df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Pre-aggregate at (normalized_query, brand_code, source)
+    """
+    raw_df = raw_df.copy()
+    raw_df.columns = raw_df.columns.str.lower()
+    _lower_str_cols(raw_df, ["normalized_query", "brand_code", "source"])
+    _coerce_numeric(raw_df, ["ads_impressions", "ads_clicks", "ads_conversions", "ads_cost_usd"])
 
-    # Compute lift vs rolling averages (if columns exist)
-    if 'cvr_30d_avg' in df.columns:
-        df['ctr_lift_vs_avg'] = df['ctr'] - df['cvr_30d_avg']
-    if 'roas_90d_avg' in df.columns:
-        df['roas_lift_vs_avg'] = df['roas'] - df['roas_90d_avg']
+    required = ["normalized_query", "brand_code", "source",
+                "ads_impressions", "ads_clicks", "ads_conversions", "ads_cost_usd"]
+    miss = [c for c in required if c not in raw_df.columns]
+    if miss:
+        raise KeyError(f"raw_df missing required columns: {miss}")
 
-    # Filter for valid rows before computing brand-level averages
-    # Only include rows with positive, non-zero ROAS and CTR
-    filtered = df[(df['roas'].notna()) & (df['roas'] > 0) & 
-                  (df['ctr'].notna()) & (df['ctr'] > 0)]
-    
-    print(f"\n[DEBUG] Total rows: {len(df)}, Valid rows for averaging: {len(filtered)}")
+    small = (raw_df[required]
+             .groupby(["normalized_query", "brand_code", "source"], as_index=False)
+             .sum())
 
-    # Compute brand averages from valid data only
-    brand_avgs = filtered.groupby('brand_code')[['ctr', 'roas']].agg(['mean', 'std', 'count'])
-    brand_avgs.columns = ['_'.join(col).strip() for col in brand_avgs.columns.values]
-    brand_avgs = brand_avgs.rename(columns={
-        'ctr_mean': 'brand_avg_ctr',
-        'roas_mean': 'brand_avg_roas',
-        'ctr_std': 'brand_std_ctr',
-        'roas_std': 'brand_std_roas',
-        'ctr_count': 'brand_ctr_count',
-        'roas_count': 'brand_roas_count'
-    })
-    
-    print("\n[ROAS Debug] Brand statistics:")
-    print(brand_avgs[['brand_avg_roas', 'brand_std_roas', 'brand_roas_count']].head())
+    # Downcast for memory
+    for c in ["ads_impressions", "ads_clicks", "ads_conversions"]:
+        small[c] = pd.to_numeric(small[c], downcast="integer")
+    small["ads_cost_usd"] = pd.to_numeric(small["ads_cost_usd"], downcast="float")
+    return small
 
-    # Merge brand averages back to main dataframe
-    df = df.merge(brand_avgs, on='brand_code', how='left')
-    
-    # Debug: Check if merge worked
-    print(f"\n[DEBUG] After merge - rows with brand_avg_roas: {df['brand_avg_roas'].notna().sum()}")
-    print(f"[DEBUG] Unique brands in main df: {df['brand_code'].nunique()}")
-    print(f"[DEBUG] Unique brands with averages: {len(brand_avgs)}")
-    
-    # Check for any brand code mismatches
-    missing_brands = set(df['brand_code'].unique()) - set(brand_avgs.index)
-    if missing_brands:
-        print(f"[DEBUG] Brands without averages: {missing_brands}")
 
-    # For brands without enough valid data, use overall averages as fallback
-    overall_avg_ctr = filtered['ctr'].mean() if len(filtered) > 0 else 0
-    overall_avg_roas = filtered['roas'].mean() if len(filtered) > 0 else 0
-    
-    print(f"\n[DEBUG] Overall averages - CTR: {overall_avg_ctr:.4f}, ROAS: {overall_avg_roas:.4f}")
-    
-    # Fill missing brand averages with overall averages
-    df['brand_avg_ctr'] = df['brand_avg_ctr'].fillna(overall_avg_ctr)
-    df['brand_avg_roas'] = df['brand_avg_roas'].fillna(overall_avg_roas)
-    
-    # Compute lift vs brand average
-    df['ctr_lift_vs_brand'] = df['ctr'] - df['brand_avg_ctr']
-    df['roas_lift_vs_brand'] = df['roas'] - df['brand_avg_roas']
+def _join_clusters(agg_query_df: pd.DataFrame, cluster_df: pd.DataFrame) -> pd.DataFrame:
+    cluster_df = cluster_df.copy()
+    cluster_df.columns = cluster_df.columns.str.lower()
+    if "normalized_query" not in cluster_df.columns or "cluster_id" not in cluster_df.columns:
+        raise KeyError("cluster_df must contain ['cluster_id', 'normalized_query'].")
 
-    # Print sample data to check values
-    print("\n[DEBUG] Sample ROAS data before flagging:")
-    sample = df[df['roas'].notna() & (df['roas'] > 0)][['brand_code', 'roas', 'brand_avg_roas', 'roas_lift_vs_brand']].head(10)
-    print(sample)
+    cluster_map = cluster_df[["cluster_id", "normalized_query"]].drop_duplicates()
+    merged = cluster_map.merge(agg_query_df, on="normalized_query", how="inner")
+    return merged
 
-    def flag_tier_percentile(metric, brand_code, all_data, metric_col):
-        """
-        Flag performance tier using percentile-based approach.
-        This ensures a good distribution of low/medium/high.
-        """
-        if pd.isna(metric) or metric <= 0:
-            return 'low'
-        
-        # Get brand data
-        brand_data = all_data[all_data['brand_code'] == brand_code][metric_col]
-        brand_data = brand_data[brand_data > 0]  # Only positive values
-        
-        if len(brand_data) < 3:
-            # Too few data points, use simple logic
-            if len(brand_data) == 0:
-                return 'unknown'
-            median = brand_data.median()
-            return 'high' if metric > median else 'low'
-        
-        # Calculate percentiles
-        p33 = brand_data.quantile(0.33)
-        p67 = brand_data.quantile(0.67)
-        
-        if metric <= p33:
-            return 'low'
-        elif metric >= p67:
-            return 'high'
+
+def _aggregate_to_cluster(merged: pd.DataFrame) -> pd.DataFrame:
+    agg_df = (merged
+              .groupby(["cluster_id", "brand_code", "source"], dropna=False)
+              .agg(
+                  ads_impressions=("ads_impressions", "sum"),
+                  ads_clicks=("ads_clicks", "sum"),
+                  ads_conversions=("ads_conversions", "sum"),
+                  ads_cost_usd=("ads_cost_usd", "sum"),
+              )
+              .reset_index())
+    _lower_str_cols(agg_df, ["source", "brand_code"])
+    _coerce_numeric(agg_df, ["ads_impressions", "ads_clicks", "ads_conversions", "ads_cost_usd"])
+
+    # Compute metrics (ads only)
+    ads_mask = agg_df["source"].eq("ads")
+    agg_df["ctr"] = np.where(
+        ads_mask, agg_df["ads_clicks"] / agg_df["ads_impressions"].replace(0, np.nan), np.nan
+    )
+    agg_df["cvr"] = np.where(
+        ads_mask, agg_df["ads_conversions"] / agg_df["ads_clicks"].replace(0, np.nan), np.nan
+    )
+    agg_df["roas"] = np.where(
+        ads_mask, agg_df["ads_conversions"] / agg_df["ads_cost_usd"].replace(0, np.nan), np.nan
+    )
+    return agg_df
+
+
+def _brand_global_baselines(agg_df: pd.DataFrame, brand_weight: float) -> pd.DataFrame:
+    """
+    Build brand and global baselines (ads only), then a weighted baseline.
+    """
+    ads = agg_df[agg_df["source"] == "ads"].copy()
+    if ads.empty:
+        # no ads rows → just return placeholders
+        out = agg_df.copy()
+        out["ctr_baseline"] = np.nan
+        out["cvr_baseline"] = np.nan
+        out["roas_baseline"] = np.nan
+        return out
+
+    # Brand-level baseline
+    brand_base = (ads
+                  .groupby("brand_code", as_index=False)
+                  .agg(
+                      bc_clicks=("ads_clicks", "sum"),
+                      bc_impr=("ads_impressions", "sum"),
+                      bc_conv=("ads_conversions", "sum"),
+                      bc_cost=("ads_cost_usd", "sum"),
+                  ))
+    brand_base["bc_ctr"] = brand_base.apply(lambda r: _safe_rate(r["bc_clicks"], r["bc_impr"]), axis=1)
+    brand_base["bc_cvr"] = brand_base.apply(lambda r: _safe_rate(r["bc_conv"], r["bc_clicks"]), axis=1)
+    brand_base["bc_roas"] = brand_base.apply(lambda r: _safe_rate(r["bc_conv"], r["bc_cost"]), axis=1)
+
+    # Global baseline
+    g_clicks = ads["ads_clicks"].sum()
+    g_impr = ads["ads_impressions"].sum()
+    g_conv = ads["ads_conversions"].sum()
+    g_cost = ads["ads_cost_usd"].sum()
+    g_ctr = _safe_rate(g_clicks, g_impr)
+    g_cvr = _safe_rate(g_conv, g_clicks)
+    g_roas = _safe_rate(g_conv, g_cost)
+
+    out = agg_df.merge(brand_base[["brand_code", "bc_ctr", "bc_cvr", "bc_roas"]], on="brand_code", how="left")
+    out["ctr_baseline"] = brand_weight * out["bc_ctr"] + (1 - brand_weight) * g_ctr
+    out["cvr_baseline"] = brand_weight * out["bc_cvr"] + (1 - brand_weight) * g_cvr
+    out["roas_baseline"] = brand_weight * out["bc_roas"] + (1 - brand_weight) * g_roas
+    return out.drop(columns=["bc_ctr", "bc_cvr", "bc_roas"], errors="ignore")
+
+
+def _apply_low_volume_flags(df: pd.DataFrame, min_impr: int, min_clicks: int, min_conv: int) -> pd.DataFrame:
+    df = df.copy()
+    df["low_volume"] = (
+        (df["ads_impressions"].fillna(0) < min_impr) |
+        (df["ads_clicks"].fillna(0) < min_clicks) |
+        (df["ads_conversions"].fillna(0) < min_conv)
+    )
+    return df
+
+
+def _cluster_summary(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Summarize at (cluster_id, brand_code, source) with flags for above/below.
+    """
+    keep_cols = ["cluster_id", "brand_code", "source",
+                 "ads_impressions", "ads_clicks", "ads_conversions", "ads_cost_usd",
+                 "ctr", "cvr", "roas",
+                 "ctr_baseline", "cvr_baseline", "roas_baseline",
+                 "low_volume", "ctr_sig", "cvr_sig", "roas_above"]
+    d = df[keep_cols].copy()
+
+    # Core performance score (simple, adjust as you wish)
+    # Example: weighted z-sig for CTR + CVR, bonus for ROAS>baseline
+    d["perf_score"] = (
+        (d["ctr_sig"].fillna(False).astype(int) * 1.0) +
+        (d["cvr_sig"].fillna(False).astype(int) * 1.0) +
+        (d["roas_above"].fillna(False).astype(int) * 0.5)
+    )
+
+    # is_above_avg flag: any of CTR/CVR significant or ROAS above baseline AND not low volume
+    d["is_above_avg"] = (~d["low_volume"]) & (
+        d["ctr_sig"].fillna(False) | d["cvr_sig"].fillna(False) | d["roas_above"].fillna(False)
+    )
+
+    return d
+
+
+# -----------------------------------------------------------
+# Public API expected by pipeline_nodes.py
+# -----------------------------------------------------------
+
+def run_performance_analysis(
+    *,
+    raw_path: Path,
+    clusters_path: Path,
+    hist_days: int = 90,
+    brand_weight: float = 0.5,
+    alpha: float = 0.05,
+    test_type: str = "prop",
+    min_impr: int = 200,
+    min_clicks: int = 20,
+    min_conv: int = 1,
+    exclude_branded: bool = False,
+) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """
+    Reads parquet/CSV inputs, computes per-(cluster,brand,source) metrics vs. baselines,
+    returns (perf_df, flags_df, summary_df).
+    """
+    if not raw_path or not Path(raw_path).exists():
+        raise FileNotFoundError(f"raw_path not found: {raw_path}")
+    if not clusters_path or not Path(clusters_path).exists():
+        raise FileNotFoundError(f"clusters_path not found: {clusters_path}")
+
+    # Load inputs
+    def _read_any(p: Path) -> pd.DataFrame:
+        p = Path(p)
+        if p.suffix.lower() == ".parquet":
+            return pd.read_parquet(p)
+        return pd.read_csv(p)
+
+    raw_df = _read_any(Path(raw_path))
+    cluster_df = _read_any(Path(clusters_path))
+
+    # Aggregate & compute
+    agg_query = _pre_aggregate_raw(raw_df)
+    merged = _join_clusters(agg_query, cluster_df)
+    agg_df = _aggregate_to_cluster(merged)
+
+    # Only evaluate for ADS rows; keep others for completeness
+    ads_mask = agg_df["source"].eq("ads")
+    base_df = agg_df.copy()
+    base_df = _brand_global_baselines(base_df, brand_weight=brand_weight)
+
+    # Low volume flags
+    base_df = _apply_low_volume_flags(base_df, min_impr=min_impr, min_clicks=min_clicks, min_conv=min_conv)
+
+    # Prepare empty columns for flags to ensure they exist
+    for col in ['ctr_z', 'ctr_p', 'ctr_sig', 'cvr_z', 'cvr_p', 'cvr_sig', 'roas_diff', 'roas_above']:
+        if col in ['ctr_sig', 'cvr_sig', 'roas_above']:
+            base_df[col] = False
         else:
-            return 'medium'
+            base_df[col] = np.nan
 
-    # Apply percentile-based flagging
-    df['ctr_flag'] = df.apply(
-        lambda row: flag_tier_percentile(row['ctr'], row['brand_code'], df, 'ctr'), 
-        axis=1
-    )
-    df['roas_flag'] = df.apply(
-        lambda row: flag_tier_percentile(row['roas'], row['brand_code'], df, 'roas'), 
-        axis=1
-    )
+    # For ads rows only, calculate statistics
+    if ads_mask.any():
+        ads_df = base_df[ads_mask].copy()
+        
+        # CTR stats
+        ctr_z_list, ctr_p_list = [], []
+        for _, r in ads_df.iterrows():
+            z, p = _z_test_two_proportions(
+                r.get("ads_clicks", 0.0), r.get("ads_impressions", 0.0),
+                r.get("ctr_baseline", np.nan) * r.get("ads_impressions", 0.0), r.get("ads_impressions", 0.0)
+            )
+            ctr_z_list.append(z)
+            ctr_p_list.append(p)
+        
+        ads_df['ctr_z'] = ctr_z_list
+        ads_df['ctr_p'] = ctr_p_list
+        ads_df['ctr_sig'] = ads_df['ctr_p'] <= alpha
+        
+        # CVR stats
+        cvr_z_list, cvr_p_list = [], []
+        for _, r in ads_df.iterrows():
+            z, p = _z_test_two_proportions(
+                r.get("ads_conversions", 0.0), r.get("ads_clicks", 0.0),
+                r.get("cvr_baseline", np.nan) * r.get("ads_clicks", 0.0), r.get("ads_clicks", 0.0)
+            )
+            cvr_z_list.append(z)
+            cvr_p_list.append(p)
+        
+        ads_df['cvr_z'] = cvr_z_list
+        ads_df['cvr_p'] = cvr_p_list
+        ads_df['cvr_sig'] = ads_df['cvr_p'] <= alpha
+        
+        # ROAS comparison
+        ads_df['roas_diff'] = ads_df['roas'] - ads_df['roas_baseline']
+        ads_df['roas_above'] = ads_df['roas_diff'] > 0
+        
+        # Fix: Cast columns to appropriate types before updating
+        for col in ads_df.columns:
+            if col in base_df.columns:
+                # Get the dtype from the base dataframe
+                target_dtype = base_df[col].dtype
+                # Cast the ads dataframe column to match
+                ads_df[col] = ads_df[col].astype(target_dtype)
+        
+        # Update the main dataframe with calculated values
+        base_df.update(ads_df)
 
-    # Debug: Check flag distribution
-    print("\n[DEBUG] ROAS flag distribution:")
-    print(df['roas_flag'].value_counts())
-    print("\n[DEBUG] CTR flag distribution:")
-    print(df['ctr_flag'].value_counts())
-    
-    # Debug: Show distribution by brand
-    print("\n[DEBUG] Flag distribution by brand:")
-    flag_dist = df.groupby(['brand_code', 'ctr_flag']).size().unstack(fill_value=0)
-    print("CTR flags by brand:")
-    print(flag_dist)
-    
-    flag_dist_roas = df.groupby(['brand_code', 'roas_flag']).size().unstack(fill_value=0)
-    print("\nROAS flags by brand:")
-    print(flag_dist_roas)
+    # flags_df: only flags/diagnostics
+    flags_cols = [
+        "cluster_id", "brand_code", "source",
+        "low_volume", "ctr_z", "ctr_p", "ctr_sig",
+        "cvr_z", "cvr_p", "cvr_sig",
+        "roas_diff", "roas_above"
+    ]
+    flags_df = base_df[flags_cols].copy()
 
-    return df
+    # perf_df: full metrics + baselines
+    perf_cols = [
+        "cluster_id", "brand_code", "source",
+        "ads_impressions", "ads_clicks", "ads_conversions", "ads_cost_usd",
+        "ctr", "cvr", "roas",
+        "ctr_baseline", "cvr_baseline", "roas_baseline",
+    ]
+    perf_df = base_df[perf_cols].copy()
 
-def compute_performance():
-    """Load pre-computed performance data or compute it from existing files."""
-    
-    # Check if we already have aggregated performance data
-    perf_path = Path("output/query_performance.parquet")
-    if perf_path.exists():
-        logger.info(f"Loading existing performance data from {perf_path}")
-        perf_df = pd.read_parquet(perf_path)
-        
-        # Recalculate flags using percentile method for better distribution
-        logger.info("Recalculating performance flags using percentile method...")
-        
-        # Initialize flags if they don't exist
-        if 'ctr_flag' not in perf_df.columns:
-            perf_df['ctr_flag'] = 'medium'
-        if 'roas_flag' not in perf_df.columns:
-            perf_df['roas_flag'] = 'medium'
-        
-        perf_df = recalculate_flags_percentile(perf_df)
-        
-        # Log the new distribution
-        logger.info(f"CTR flag distribution: {perf_df['ctr_flag'].value_counts().to_dict()}")
-        logger.info(f"ROAS flag distribution: {perf_df['roas_flag'].value_counts().to_dict()}")
-        
-        # Save updated flags
-        perf_df.to_parquet(perf_path, index=False)
-        
-        return perf_df
-    
-    # Check for other performance files in your output
-    cluster_perf_path = Path("output/cluster_performance_summary.parquet")
-    if cluster_perf_path.exists():
-        logger.info(f"Loading cluster performance from {cluster_perf_path}")
-        perf_df = pd.read_parquet(cluster_perf_path)
-        
-        # Ensure it has the required columns
-        required_cols = ['cluster_id', 'brand_code', 'source', 'ctr', 'roas']
-        if all(col in perf_df.columns for col in required_cols):
-            # Initialize flags if they don't exist
-            if 'ctr_flag' not in perf_df.columns:
-                perf_df['ctr_flag'] = 'medium'
-            if 'roas_flag' not in perf_df.columns:
-                perf_df['roas_flag'] = 'medium'
-                
-            # Recalculate flags using percentile method
-            perf_df = recalculate_flags_percentile(perf_df)
-            
-            if 'ads_impressions' not in perf_df.columns and 'impressions' in perf_df.columns:
-                perf_df['ads_impressions'] = perf_df['impressions']
-            
-            return perf_df
-    
-    # If no pre-computed data exists, create dummy data for testing
-    logger.warning("No performance data found. Creating dummy data for testing...")
-    
-    # Load clustered data to get cluster/brand combinations
-    clustered_path = Path("output/clustered_queries.parquet")
-    if not clustered_path.exists():
-        raise FileNotFoundError("No clustered data found. Run clustering first.")
-    
-    clustered_df = pd.read_parquet(clustered_path)
-    
-    # Create dummy performance data with realistic distributions
-    cluster_brand_combos = clustered_df.groupby(['cluster_id', 'brand_code']).size().reset_index()[['cluster_id', 'brand_code']]
-    
-    # Create entries for both ads and gsc sources
-    perf_data = []
-    np.random.seed(42)  # For reproducibility
-    
-    for _, row in cluster_brand_combos.iterrows():
-        for source in ['ads', 'gsc']:
-            # Create more realistic dummy data with variation by brand
-            brand_multiplier = {'1md': 1.0, 'lc': 0.9, 'ee': 1.1, 'tru': 0.8}.get(row['brand_code'], 1.0)
-            
-            # Add some clusters with better performance
-            cluster_multiplier = 1.5 if row['cluster_id'] in [0, 2] else 1.0
-            
-            base_ctr = np.random.uniform(0.05, 0.15) * brand_multiplier * cluster_multiplier
-            base_roas = np.random.uniform(0.5, 4.0) * brand_multiplier * cluster_multiplier
-            
-            perf_data.append({
-                'cluster_id': row['cluster_id'],
-                'brand_code': row['brand_code'],
-                'source': source,
-                'ads_impressions': np.random.randint(1000, 10000),
-                'ctr': base_ctr * np.random.uniform(0.5, 2.0),  # Add variation
-                'roas': base_roas * np.random.uniform(0.5, 2.0),  # Add variation
-                'ctr_flag': 'medium',  # Will be recalculated
-                'roas_flag': 'medium'   # Will be recalculated
-            })
-    
-    perf_df = pd.DataFrame(perf_data)
-    
-    # Apply percentile-based flags
-    perf_df = recalculate_flags_percentile(perf_df)
-    
-    # Save for future use
-    perf_df.to_parquet("output/query_performance.parquet", index=False)
-    perf_df.to_csv("output/query_performance.csv", index=False)
-    
-    logger.info(f"Created dummy performance data with {len(perf_df)} rows")
-    logger.info(f"CTR flag distribution: {perf_df['ctr_flag'].value_counts().to_dict()}")
-    logger.info(f"ROAS flag distribution: {perf_df['roas_flag'].value_counts().to_dict()}")
-    
-    return perf_df
+    # summary_df: compact driver for downstream selection/scoring
+    summary_df = _cluster_summary(base_df)
+
+    return perf_df, flags_df, summary_df

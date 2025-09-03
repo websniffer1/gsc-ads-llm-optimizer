@@ -1,297 +1,427 @@
-import os
+from __future__ import annotations
+
 import json
 import re
-import pandas as pd
-import numpy as np
-from tqdm import tqdm
 from pathlib import Path
+from typing import Dict, List, Any, Optional, Tuple
 
-from langchain_core.messages import HumanMessage
-from langchain_anthropic import ChatAnthropic
-from langchain_google_genai import ChatGoogleGenerativeAI
+import math
+import numpy as np
+import pandas as pd
+
+# Optional: progress bar if available (safe fallback)
+try:
+    from tqdm import tqdm
+except Exception:
+    def tqdm(x, **kwargs): return x  # noop
+
+# LangChain models (both optional)
+try:
+    from langchain_core.messages import HumanMessage
+except Exception:
+    HumanMessage = None
+
+try:
+    from langchain_anthropic import ChatAnthropic
+except Exception:
+    ChatAnthropic = None
+
+try:
+    from langchain_google_genai import ChatGoogleGenerativeAI
+except Exception:
+    ChatGoogleGenerativeAI = None
+
 
 # --------------------------
-# Load API keys from connections.toml
+# API keys loader (safe if missing)
 # --------------------------
 def load_api_keys():
     import toml
     config_path = Path(__file__).parent.parent / "connections.toml"
     if not config_path.exists():
-        raise FileNotFoundError(f"{config_path} not found.")
+        return None, None
     config = toml.load(config_path)
     return (
         config.get("claude", {}).get("api_key"),
-        config.get("gemini", {}).get("api_key2")
+        config.get("gemini", {}).get("api_key2"),
     )
 
-claude_key, gemini_key = load_api_keys()
+_claude_key, _gemini_key = load_api_keys()
 
-claude_model = ChatAnthropic(
-    model="claude-3-haiku-20240307",
-    anthropic_api_key=claude_key
-) if claude_key else None
+_claude = (
+    ChatAnthropic(model="claude-3-haiku-20240307", anthropic_api_key=_claude_key)
+    if (_claude_key and ChatAnthropic) else None
+)
+_gemini = (
+    ChatGoogleGenerativeAI(model="gemini-pro", google_api_key=_gemini_key)
+    if (_gemini_key and ChatGoogleGenerativeAI) else None
+)
 
-gemini_model = ChatGoogleGenerativeAI(
-    model="gemini-pro",
-    google_api_key=gemini_key
-) if gemini_key else None
 
 # --------------------------
-# Prompt Tools
+# Utilities
 # --------------------------
-def clean_queries(queries, max_queries=100):  # Increased from 25 to 100
-    """Clean and deduplicate queries, returning up to max_queries."""
-    unique_cleaned = list(dict.fromkeys(
+def _read_any(p: Path | str) -> pd.DataFrame:
+    p = Path(p)
+    if p.suffix.lower() == ".parquet":
+        return pd.read_parquet(p)
+    return pd.read_csv(p)
+
+def _clean_queries(queries, max_queries=100) -> List[str]:
+    uniq = list(dict.fromkeys(
         q.strip().lower()
         for q in queries
         if isinstance(q, str) and q.strip()
     ))
-    return unique_cleaned[:max_queries]
+    return uniq[:max_queries]
 
-def get_brand_tone(brand_code):
+def _brand_tokens(brand_code: Optional[str]) -> set[str]:
+    if not brand_code:
+        return set()
+    s = str(brand_code).strip()
+    toks = {s, s.lower()}
+    toks.update(s.lower().replace("_", " ").split())
+    return {t for t in toks if len(t) > 1}
+
+def _strip_branded(queries: List[str], tokens: set[str]) -> List[str]:
+    if not tokens:
+        return queries
+    out = []
+    for q in queries:
+        ql = q.lower()
+        if not any(t in ql for t in tokens):
+            out.append(q)
+    return out
+
+def _mode_or_default(s: pd.Series, default: str = "unknown") -> str:
+    s = s.dropna()
+    if not s.empty:
+        m = s.mode()
+        if not m.empty:
+            return str(m.iloc[0])
+        return str(s.iloc[0])
+    return default
+
+def _soft_clip(s: str, max_len: int) -> str:
+    s = (s or "").strip()
+    if len(s) <= max_len:
+        return s
+    cut = s[:max_len]
+    sp = cut.rfind(" ")
+    return (cut if sp < 10 else cut[:sp]).rstrip()
+
+
+# --------------------------
+# Prompting
+# --------------------------
+def _brand_tone(brand_code: str) -> str:
     return {
         "1md": "scientific, trustworthy, benefit-oriented",
         "lc": "holistic, gentle, approachable",
         "tru": "luxurious, empowering, self-care focused",
-        "ee": "direct, energetic, results-driven"
-    }.get(brand_code.lower(), "professional and clear")
+        "ee": "direct, energetic, results-driven",
+    }.get(str(brand_code).lower(), "professional and clear")
 
-def build_prompt(queries, brand_code, ctr, roas, ctr_flag=None, roas_flag=None):
-    """Enhanced prompt with performance insights."""
-    # Show first 50 queries to avoid token limits
-    formatted_queries = "\n".join(f"- {q}" for q in queries[:50])
-    tone = get_brand_tone(brand_code)
-    
-    # Add performance insights based on flags
-    perf_insights = ""
-    if ctr_flag == 'high':
-        perf_insights += "- Strong CTR performance - emphasize what's working\n"
-    elif ctr_flag == 'low':
-        perf_insights += "- Low CTR - focus on more compelling headlines and clear value propositions\n"
-    else:  # medium
-        perf_insights += "- Average CTR - test new angles while maintaining current approach\n"
-    
-    if roas_flag == 'high':
-        perf_insights += "- Excellent ROAS - highlight premium value and benefits\n"
-    elif roas_flag == 'low':
-        perf_insights += "- Low ROAS - emphasize urgency, deals, and immediate value\n"
-    else:  # medium
-        perf_insights += "- Average ROAS - balance value messaging with clear CTAs\n"
-    
-    # Build the complete prompt
+def _build_prompt(
+    queries: List[str],
+    brand_code: str,
+    ctr: float | None,
+    roas: float | None,
+    ctr_flag: str | None,
+    roas_flag: str | None,
+) -> str:
+    tone = _brand_tone(brand_code)
+    formatted = "\n".join(f"- {q}" for q in queries[:50])
+    ctr_percent = (ctr or 0.0) * 100.0
+
+    perf_insights = []
+    if (ctr_flag or "unknown") == "high":
+        perf_insights.append("- Strong CTR performance — emphasize what's working")
+    elif (ctr_flag or "unknown") == "low":
+        perf_insights.append("- Low CTR — write punchier headlines & explicit value")
+    else:
+        perf_insights.append("- Average CTR — test new angles while keeping what works")
+
+    if (roas_flag or "unknown") == "high":
+        perf_insights.append("- Excellent ROAS — lean into premium value & proof")
+    elif (roas_flag or "unknown") == "low":
+        perf_insights.append("- Low ROAS — emphasize urgency, offers, and outcomes")
+    else:
+        perf_insights.append("- Average ROAS — balance value with clear CTAs")
+
     return f"""
 You are a Google Ads expert creating ad copy for a health & wellness brand.
 
-Brand: {brand_code.upper()}
+Brand: {str(brand_code).upper()}
 Brand Voice: {tone}
 
-Historical Performance:
-- CTR: {ctr:.3f}% ({ctr_flag} for this brand)
-- ROAS: {roas:.2f}x ({roas_flag} for this brand)
+Historical Performance (cluster-level):
+- CTR: {ctr_percent:.2f}% ({(ctr_flag or 'unknown')})
+- ROAS: {(roas or 0.0):.2f}x ({(roas_flag or 'unknown')})
 
 Performance Insights:
-{perf_insights}
+{chr(10).join(perf_insights)}
 
-Search Queries ({len(queries)} total, showing first 50):
-{formatted_queries}
+Search Queries ({len(queries)} total, first 50):
+{formatted}
 
 Create ad copy that:
-1. Addresses the search intent shown in these queries
-2. Uses the brand voice consistently  
-3. Improves upon historical performance metrics
-4. Includes relevant keywords from the queries
+1) Aligns with the search intent in these queries
+2) Uses the brand voice consistently
+3) Improves historical metrics (higher CTR, sustainable ROAS)
+4) Includes relevant keywords where natural
 
-For {ctr_flag} CTR, focus on: {'eye-catching headlines' if ctr_flag == 'low' else 'maintaining successful messaging'}
-For {roas_flag} ROAS, focus on: {'value and urgency' if roas_flag == 'low' else 'premium positioning'}
-
-Respond ONLY with a JSON object:
+Respond ONLY with a compact JSON object:
 {{
   "ad_group_name": "string",
-  "headlines": ["string1", "string2", "string3"],
-  "description": "string (80 chars max)",
-  "negatives": ["string1", "string2"]
-}}""".strip()
+  "headlines": ["string1","string2","string3"],
+  "description": "string (<=80 chars)",
+  "negatives": ["string1","string2"]
+}}
+""".strip()
 
-def extract_json(text: str):
-    match = re.search(r"\{.*\}", text, re.DOTALL)
-    if match:
+def _extract_json(text: str):
+    if not isinstance(text, str):
+        return None
+    m = re.search(r"\{.*\}", text, re.DOTALL)
+    if not m:
+        return None
+    try:
+        return json.loads(m.group(0))
+    except json.JSONDecodeError:
+        return None
+
+def _call_llm(prompt: str) -> Optional[dict]:
+    if HumanMessage is None:
+        return None
+    msg = HumanMessage(content=prompt)
+
+    # Claude first
+    if _claude:
         try:
-            return json.loads(match.group(0))
-        except json.JSONDecodeError as e:
-            print("JSON decode error:", e)
+            resp = _claude.invoke([msg])
+            parsed = _extract_json(getattr(resp, "content", ""))
+            if parsed:
+                return parsed
+        except Exception:
+            pass
+
+    # Gemini fallback
+    if _gemini:
+        try:
+            resp = _gemini.invoke([msg])
+            parsed = _extract_json(getattr(resp, "content", ""))
+            if parsed:
+                return parsed
+        except Exception:
+            pass
+
     return None
 
-def call_model(prompt: str):
-    message = HumanMessage(content=prompt)
-
-    if claude_model:
-        try:
-            response = claude_model.invoke([message])
-            return extract_json(response.content)
-        except Exception as e:
-            print("Claude failed:", e)
-
-    if gemini_model:
-        try:
-            response = gemini_model.invoke([message])
-            return extract_json(response.content)
-        except Exception as e:
-            print("Gemini failed:", e)
-
-    return None
 
 # --------------------------
-# Main LangGraph Function
+# Ranking & selection
 # --------------------------
-def generate_ads_for_clusters(df: pd.DataFrame) -> pd.DataFrame:
-    required = {"cluster_id", "normalized_query", "brand_code", "ctr", "roas", "ctr_flag", "roas_flag"}
-    missing = required - set(df.columns)
-    if missing:
-        raise ValueError(f"Missing required columns: {missing}")
+def _rank_clusters(summary: pd.DataFrame, top_n: int) -> pd.DataFrame:
+    s = summary.copy()
+    s.columns = s.columns.str.lower()
 
-    outputs = []
-    
-    # Check if we have all_queries column
-    has_all_queries = 'all_queries' in df.columns
-    if has_all_queries:
-        print(f"Found 'all_queries' column")
+    if "perf_score" in s.columns:
+        s = s.sort_values(["is_above_avg", "perf_score"], ascending=[False, False])
+    elif {"ctr_lift", "roas_lift"}.issubset(s.columns):
+        s = s.sort_values(["is_above_avg", "ctr_lift", "roas_lift"], ascending=[False, False, False])
+    elif "avg_ctr" in s.columns:
+        s = s.sort_values(["is_above_avg", "avg_ctr"], ascending=[False, False])
     else:
-        print("No 'all_queries' column found - using normalized_query only")
-    
-    # Group by cluster_id
-    clusters = df.groupby("cluster_id")
-    
-    for cluster_id, cluster_group in tqdm(clusters, desc="Generating ad copy"):
-        # Process each brand in the cluster
-        brands_in_cluster = cluster_group.groupby("brand_code")
-        
-        for brand_code, brand_group in brands_in_cluster:
-            # Collect queries for this brand-cluster combination
-            all_queries = []
-            
-            if has_all_queries:
-                # Safely extract queries from all_queries column
-                for idx, row in brand_group.iterrows():
-                    try:
-                        # Get the value from all_queries column
-                        queries_value = row['all_queries']
-                        
-                        # Check if it's not null (handle various null types)
-                        if queries_value is not None and not (isinstance(queries_value, float) and np.isnan(queries_value)):
-                            if isinstance(queries_value, list):
-                                all_queries.extend(queries_value)
-                            elif isinstance(queries_value, (np.ndarray, pd.Series)):
-                                all_queries.extend(queries_value.tolist())
-                            elif isinstance(queries_value, str):
-                                # Might be a string representation of a list
-                                all_queries.append(queries_value)
-                    except Exception as e:
-                        print(f"Error processing all_queries for row {idx}: {e}")
-                        continue
-            
-            # If no queries from all_queries, use normalized_query
-            if not all_queries:
-                # Filter for valid normalized queries
-                valid_queries = brand_group["normalized_query"].dropna()
-                all_queries = [q for q in valid_queries if isinstance(q, str) and q.strip()]
-            
-            # Clean and deduplicate - increased limit to 100
-            all_queries = clean_queries(all_queries, max_queries=100)
-            
-            if not all_queries:
-                print(f"Skipped cluster {cluster_id}, brand {brand_code}: No valid queries")
-                continue
-            
-            # Skip if no performance data
-            if brand_group["ctr"].isna().all() and brand_group["roas"].isna().all():
-                print(f"Skipped cluster {cluster_id}, brand {brand_code}: No performance data")
-                continue
-            
-            # Calculate metrics
-            ctr = brand_group["ctr"].mean() if brand_group["ctr"].notna().any() else 0.0
-            roas = brand_group["roas"].mean() if brand_group["roas"].notna().any() else 0.0
-            
-            # Get performance flags - use mode (most common) or first value
-            ctr_flags = brand_group["ctr_flag"].dropna()
-            roas_flags = brand_group["roas_flag"].dropna()
-            
-            # Try to get the most common flag value
-            if len(ctr_flags) > 0:
-                ctr_flag = ctr_flags.mode()[0] if len(ctr_flags.mode()) > 0 else ctr_flags.iloc[0]
-            else:
-                ctr_flag = "unknown"
-                
-            if len(roas_flags) > 0:
-                roas_flag = roas_flags.mode()[0] if len(roas_flags.mode()) > 0 else roas_flags.iloc[0]
-            else:
-                roas_flag = "unknown"
-            
-            # Log processing info with color coding for performance
-            perf_indicator = ""
-            if ctr_flag == 'high' and roas_flag == 'high':
-                perf_indicator = "⭐"  # Star performer
-            elif ctr_flag == 'high' or roas_flag == 'high':
-                perf_indicator = "📈"  # Good performer
-            elif ctr_flag == 'low' and roas_flag == 'low':
-                perf_indicator = "⚠️"   # Needs improvement
-            
-            print(f"{perf_indicator} Processing cluster {cluster_id}, brand {brand_code}: "
-                  f"{len(all_queries)} queries, CTR={ctr:.4f} ({ctr_flag}), ROAS={roas:.4f} ({roas_flag})")
-            
-            # Generate ad copy with enhanced prompt
-            prompt = build_prompt(all_queries, brand_code, ctr, roas, ctr_flag, roas_flag)
-            result = call_model(prompt)
-            
-            if result and isinstance(result, dict) and result.get("ad_group_name"):
-                result.update({
-                    "cluster_id": cluster_id,
-                    "brand_code": brand_code,
-                    "ctr": ctr,
-                    "roas": roas,
-                    "ctr_flag": ctr_flag,
-                    "roas_flag": roas_flag,
-                    "queries_used": len(all_queries),
-                    "sample_queries": all_queries[:5]  # Store first 5 for reference
-                })
-                outputs.append(result)
-                print(f"✓ Generated ads for cluster {cluster_id}, brand {brand_code} using {len(all_queries)} queries")
-            else:
-                print(f"✗ Failed to generate ads for cluster {cluster_id}, brand {brand_code}")
-    
-    # Create output dataframe
-    output_df = pd.DataFrame(outputs)
-    output_dir = Path("output")
-    output_dir.mkdir(exist_ok=True)
-    
-    if not output_df.empty:
-        # Convert sample_queries list to string for CSV compatibility
-        if 'sample_queries' in output_df.columns:
-            output_df['sample_queries'] = output_df['sample_queries'].apply(
-                lambda x: ', '.join(x[:3]) if isinstance(x, list) else str(x)
-            )
-        
-        output_df.to_parquet(output_dir / "llm_ad_recommendations.parquet", index=False)
-        output_df.to_csv(output_dir / "llm_ad_recommendations.csv", index=False)
-        
-        print(f"\n{'='*60}")
-        print(f"✓ Successfully generated {len(output_df)} ad recommendations")
-        print(f"{'='*60}")
-        print(f"Ads by brand: {output_df.groupby('brand_code').size().to_dict()}")
-        print(f"Average queries used: {output_df['queries_used'].mean():.1f}")
-        print(f"Query range: {output_df['queries_used'].min()} - {output_df['queries_used'].max()}")
-        
-        # Performance summary
-        print(f"\nPerformance Distribution:")
-        print(f"CTR flags: {output_df['ctr_flag'].value_counts().to_dict()}")
-        print(f"ROAS flags: {output_df['roas_flag'].value_counts().to_dict()}")
-        
-        # Identify top performers
-        top_performers = output_df[(output_df['ctr_flag'] == 'high') & (output_df['roas_flag'] == 'high')]
-        if len(top_performers) > 0:
-            print(f"\n⭐ {len(top_performers)} Top Performing Segments (High CTR & ROAS):")
-            for _, row in top_performers.iterrows():
-                print(f"   - Cluster {row['cluster_id']}, Brand {row['brand_code']}: {row['ad_group_name']}")
-    else:
-        print("\n✗ Warning: No ads were generated for any cluster")
-    
-    return output_df
+        s = s.sort_values("cluster_id", ascending=True)
+
+    return s.head(int(top_n))
+
+
+def _seed_queries_by_cluster(clu: pd.DataFrame, max_queries_per_cluster: int) -> Dict[int, List[str]]:
+    df = clu.copy()
+    df.columns = df.columns.str.lower()
+
+    # prefer ads if available
+    if "source" in df.columns:
+        df = df[df["source"].astype(str).str.lower() == "ads"]
+
+    qcol = "normalized_query" if "normalized_query" in df.columns else ("query" if "query" in df.columns else None)
+    if qcol is None or "cluster_id" not in df.columns:
+        return {}
+
+    out: Dict[int, List[str]] = {}
+    for cid, grp in df.groupby("cluster_id"):
+        qs = _clean_queries(grp[qcol].dropna().tolist(), max_queries=max_queries_per_cluster)
+        out[int(cid)] = qs
+    return out
+
+
+# --------------------------
+# Offline fallback ad
+# --------------------------
+def _fallback_ad(brand_code: str, queries: List[str]) -> dict:
+    seed = (queries[0] if queries else "wellness")
+    brand_uc = str(brand_code).upper()
+    h1 = f"{brand_uc}: {seed.title()} Solutions"[:30]
+    h2 = f"{seed.title()} by {brand_uc}"[:30]
+    desc = f"Explore {seed} with {brand_uc}. Trusted quality, fast shipping."[:80]
+    return {
+        "ad_group_name": f"{brand_uc} - {seed[:40]}",
+        "headlines": [h1, h2, f"Shop {brand_uc} — {seed.title()}"[:30]],
+        "description": desc,
+        "negatives": ["free", "jobs"]
+    }
+
+
+# --------------------------
+# Public API
+# --------------------------
+BRAND_LANDING = {
+    "1md": "https://1md.org/",
+    "lc": "https://www.liveconscious.com/",
+    "tru": "https://trualchemy.co/",
+    "ee": "https://www.essentialelementsnutrition.com/",
+}
+
+def generate_ads_for_clusters(
+    *,
+    cluster_summary_path: Path | str,
+    clusters_path: Path | str,
+    top_n: int = 50,
+    max_queries_per_cluster: int = 100,
+    exclude_branded: bool = False,
+    brands: list[str] | None = None,
+    sources: list[str] | None = None,
+) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """
+    Selects top clusters by performance and generates ad suggestions.
+
+    Returns:
+      ads_df: rows with columns
+        ['cluster_id','brand_code','headline_1','headline_2','description',
+         'headline_1_full','headline_2_full','description_full',
+         'ad_group_name','negatives','final_url','path1','path2','sample_queries',
+         'ctr','roas','ctr_flag','roas_flag']
+      rejected_df: rows with ['cluster_id','reason']
+    """
+    # Load inputs
+    summary = _read_any(cluster_summary_path)
+    clusters = _read_any(clusters_path)
+
+    summary.columns = summary.columns.str.lower()
+    clusters.columns = clusters.columns.str.lower()
+
+    # Ensure required cols
+    if "cluster_id" not in summary.columns:
+        raise KeyError("cluster_summary is missing 'cluster_id'")
+    if "cluster_id" not in clusters.columns:
+        raise KeyError("clusters file is missing 'cluster_id'")
+
+    # Optional filters
+    if brands:
+        bset = {b.lower() for b in brands}
+        if "brand_code" in summary.columns:
+            summary = summary[summary["brand_code"].astype(str).str.lower().isin(bset)]
+        if "brand_code" in clusters.columns:
+            clusters = clusters[clusters["brand_code"].astype(str).str.lower().isin(bset)]
+
+    if sources:
+        sset = {s.lower() for s in sources}
+        if "source" in summary.columns:
+            summary = summary[summary["source"].astype(str).str.lower().isin(sset)]
+        if "source" in clusters.columns:
+            clusters = clusters[clusters["source"].astype(str).str.lower().isin(sset)]
+
+    # Seed queries per cluster
+    seed_map = _seed_queries_by_cluster(clusters, max_queries_per_cluster=max_queries_per_cluster)
+
+    # Pick top clusters
+    ranked = _rank_clusters(summary, top_n=top_n)
+
+    # Iterate cluster + brand pairs if present
+    pair_cols = ["cluster_id"]
+    if "brand_code" in ranked.columns:
+        pair_cols.append("brand_code")
+    pairs = ranked[pair_cols].drop_duplicates()
+
+    ads_rows: List[dict] = []
+    rejected_rows: List[dict] = []
+
+    for _, row in tqdm(pairs.iterrows(), total=len(pairs), desc="Ad generation"):
+        cid = int(row["cluster_id"])
+        brand_code = str(row["brand_code"]) if "brand_code" in row and pd.notna(row["brand_code"]) else None
+
+        queries = seed_map.get(cid, [])
+        if exclude_branded and brand_code:
+            queries = _strip_branded(queries, _brand_tokens(brand_code))
+
+        if not queries:
+            rejected_rows.append({"cluster_id": cid, "reason": "no-queries"})
+            continue
+
+        # Pull metrics for prompt (robust to missing cols)
+        sub = ranked[ranked["cluster_id"] == cid]
+        if brand_code and "brand_code" in ranked.columns:
+            sub = sub[sub["brand_code"].astype(str) == brand_code]
+
+        avg_ctr = float(sub["avg_ctr"].iloc[0]) if "avg_ctr" in sub.columns and not sub["avg_ctr"].isna().all() else math.nan
+        avg_roas = float(sub["avg_roas"].iloc[0]) if "avg_roas" in sub.columns and not sub["avg_roas"].isna().all() else math.nan
+
+        # Heuristic flags from lifts/baselines if available
+        ctr_flag = "unknown"
+        roas_flag = "unknown"
+        if {"ctr_lift", "ctr_baseline"}.issubset(sub.columns):
+            ctr_flag = "high" if sub["ctr_lift"].iloc[0] > 0 else ("low" if sub["ctr_lift"].iloc[0] < 0 else "medium")
+        if {"roas_lift", "roas_baseline"}.issubset(sub.columns):
+            roas_flag = "high" if sub["roas_lift"].iloc[0] > 0 else ("low" if sub["roas_lift"].iloc[0] < 0 else "medium")
+
+        # Build prompt and call LLM (with offline fallback)
+        prompt = _build_prompt(queries, brand_code or "brand", avg_ctr if not math.isnan(avg_ctr) else 0.0, avg_roas if not math.isnan(avg_roas) else 0.0, ctr_flag, roas_flag)
+        result = _call_llm(prompt) or _fallback_ad(brand_code or "brand", queries)
+
+        # Normalize to standard columns
+        ad_group_name = str(result.get("ad_group_name", f"{(brand_code or 'Brand').upper()} - Cluster {cid}"))[:80]
+        headlines = result.get("headlines", [])
+        h1_full = str(headlines[0]) if len(headlines) > 0 else f"{(brand_code or 'Brand').upper()} — Official"
+        h2_full = str(headlines[1]) if len(headlines) > 1 else "Shop Today"
+        desc_full = str(result.get("description", ""))
+
+        headline_1 = _soft_clip(h1_full, 30)
+        headline_2 = _soft_clip(h2_full, 30)
+        description = _soft_clip(desc_full, 90)
+        negatives = result.get("negatives", [])
+        negatives_str = "; ".join(map(str, negatives)) if isinstance(negatives, list) else str(negatives)
+
+        # Display paths (cosmetic), 15 chars each
+        path1 = re.sub(r"[^a-z0-9-]", "", (queries[0] if queries else "shop").lower().replace(" ", "-"))[:15]
+        path2 = re.sub(r"[^a-z0-9-]", "", (queries[1] if len(queries) > 1 else "best-sellers").lower().replace(" ", "-"))[:15]
+
+        # Final URL (real landing). Use brand home unless you have per-cluster mapping.
+        base_url = BRAND_LANDING.get((brand_code or "").lower(), "https://example.com/")
+        final_url = base_url
+
+        ads_rows.append({
+            "cluster_id": cid,
+            "brand_code": brand_code,
+            "ad_group_name": ad_group_name,
+            "headline_1": headline_1,
+            "headline_2": headline_2,
+            "description": description,
+            "headline_1_full": h1_full,
+            "headline_2_full": h2_full,
+            "description_full": desc_full,
+            "negatives": negatives_str,
+            "final_url": final_url,
+            "path1": path1,
+            "path2": path2,
+            "sample_queries": "; ".join(queries[:5]),
+            "ctr": avg_ctr,      # may be NaN when unknown
+            "roas": avg_roas,    # may be NaN when unknown
+            "ctr_flag": ctr_flag,
+            "roas_flag": roas_flag,
+        })
+
+    ads_df = pd.DataFrame(ads_rows)
+    rejected_df = pd.DataFrame(rejected_rows) if rejected_rows else pd.DataFrame(columns=["cluster_id","reason"])
+    return ads_df, rejected_df
