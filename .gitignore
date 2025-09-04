@@ -228,3 +228,17 @@ reports/*.json
 test_embeddings.py
 test.py
 
+
+# logs
+logs/*
+/logs/*
+logs/
+
+# backups
+backup_*/
+
+# plots
+plots/*
+
+# reports
+reports/*
