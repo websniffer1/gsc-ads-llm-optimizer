@@ -242,3 +242,14 @@ plots/*
 
 # reports
 reports/*
+
+
+Add-Content -Path .gitignore -Value @"
+# Large binary files
+*.parquet
+*.index
+*.faiss
+*.pkl
+logs/
+output/
+"@
