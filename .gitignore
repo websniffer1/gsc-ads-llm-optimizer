@@ -244,7 +244,8 @@ plots/*
 reports/*
 
 
-Add-Content -Path .gitignore -Value @"
+# Create a comprehensive .gitignore
+@"
 # Large binary files
 *.parquet
 *.index
@@ -252,4 +253,4 @@ Add-Content -Path .gitignore -Value @"
 *.pkl
 logs/
 output/
-"@
+"@ | Out-File .gitignore -Encoding utf8
