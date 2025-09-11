@@ -289,7 +289,7 @@ def _build_underperformers_section(
     top_n: int = 15,
     min_impr: int = 500,
     min_clicks: int = 25,
-    alpha: float = 0.05,
+    alpha: float = 0.05,           # kept for API compat; unused now
     col_overrides: Optional[dict] = None,
 ) -> tuple[str, Optional[Path]]:
     """
@@ -322,7 +322,6 @@ def _build_underperformers_section(
     logger.info("Underperformers: available columns (%d): %s%s",
                 len(cols_list), ", ".join(cols_list[:60]), " …" if len(cols_list) > 60 else "")
 
-    # Regex finder
     import re as _re
     def _find(regexes: list[str]) -> Optional[str]:
         for c in cols_list:
@@ -333,23 +332,20 @@ def _build_underperformers_section(
 
     col_overrides = col_overrides or {}
 
-    # Map columns (tuned to your sample schema; still tolerant)
+    # ---- Column mappings ----
     col_cluster   = col_overrides.get("cluster")      or _find([r"^cluster(_?id)?$", r"\bcid\b"])
     col_brand     = col_overrides.get("brand")        or _find([r"^brand(_?code|_?id)?$", r"\bbrand\b"])
     col_source    = col_overrides.get("source")       or _find([r"^source$"])
 
-    col_roas      = col_overrides.get("roas_recent")  or _find([r"^roas$", r"^ads?_?roas_?1?4d$", r"\broas_?recent\b"])
+    col_roas      = col_overrides.get("roas_recent")  or _find([r"^roas$", r"^ads?_?roas(_\d+d)?$", r"\broas_?recent\b"])
     col_roas_base = col_overrides.get("roas_base")    or _find([r"^roas_?baseline$", r"\broas_?90d(\b|_avg)?\b", r"\bbrand_?roas_?90d\b"])
 
     col_impr      = col_overrides.get("impr_recent")  or _find([r"^ads?_?impressions(_\d+d)?$", r"\bimpressions?_?recent\b"])
     col_clicks    = col_overrides.get("clicks_recent")or _find([r"^ads?_?clicks(_\d+d)?$", r"\bclicks?_?recent\b"])
     col_spend     = col_overrides.get("spend_recent") or _find([r"^ads?_?cost(_?usd)?(_\d+d)?$", r"\bspend_?1?4d\b", r"\bcost_?recent\b"])
 
-    col_ctr       = col_overrides.get("ctr_recent")   or _find([r"^ctr$", r"^ads?_?ctr_?1?4d$", r"\bctr_?recent\b"])
+    col_ctr       = col_overrides.get("ctr_recent")   or _find([r"^ctr$", r"^ads?_?ctr(_\d+d)?$", r"\bctr_?recent\b"])
     col_ctr_base  = col_overrides.get("ctr_base")     or _find([r"^ctr_?baseline$", r"\bctr_?90d(\b|_avg)?\b", r"\bbrand_?ctr_?90d\b"])
-
-    col_p_roas    = col_overrides.get("p_roas")       or _find([r"\bp(_?value)?_?roas\b"])
-    col_p_ctr     = col_overrides.get("p_ctr")        or _find([r"\bp(_?value)?_?ctr\b"])
 
     col_roas_above= col_overrides.get("roas_above")   or _find([r"^roas_?above$"])
     col_is_above  = col_overrides.get("is_above")     or _find([r"^is_?above_?avg$"])
@@ -360,42 +356,34 @@ def _build_underperformers_section(
 
     work = df.copy()
 
-    # 0) Keep only 'ads' source if present (prevents GSC dupes)
+    # Filter to ADS only (avoid GSC dupes)
     if col_source and col_source in work.columns:
         before = len(work)
         work = work[work[col_source].astype(str).str.lower() == "ads"].copy()
         logger.info("Underperformers: filtered source==ads (%d → %d rows).", before, len(work))
 
-    # Coerce numerics
-    for c in [col_roas, col_roas_base, col_impr, col_clicks, col_spend, col_ctr, col_ctr_base, col_p_roas, col_p_ctr]:
+    # Coerce numerics needed for math
+    for c in [col_roas, col_roas_base, col_impr, col_clicks, col_spend, col_ctr, col_ctr_base]:
         if c and c in work.columns:
             work[c] = pd.to_numeric(work[c], errors="coerce")
 
-    # Baseline fallback: brand median if missing
+    # Baseline fallback (per-brand median) if missing
     if not col_roas_base:
         col_roas_base = "__roas_baseline_brand_median__"
         work[col_roas_base] = work.groupby(col_brand)[col_roas].transform("median")
         logger.info("Underperformers: using per-brand median recent ROAS as baseline.")
 
-    # 1) De-dupe FLAGS before merge to avoid row blow-ups
+    # Merge flags if available (de-duped by cluster)
     if flags_csv and flags_csv.exists():
         try:
             flags = pd.read_csv(flags_csv)
             if "cluster_id" in flags.columns:
-                # prefer the "worst" roas_flag if present: low > mid > high
-                if "roas_flag" in flags.columns:
-                    order = {"low": 3, "mid": 2, "high": 1}
-                    flags["_roas_flag_rank"] = flags["roas_flag"].map(order).fillna(0)
-                    flags = flags.sort_values("_roas_flag_rank", ascending=False)
                 flags = flags.drop_duplicates(subset=["cluster_id"], keep="first")
-                before = len(work)
-                work = work.merge(flags.drop(columns=[c for c in ["_roas_flag_rank"] if c in flags.columns]),
-                                  left_on=col_cluster, right_on="cluster_id", how="left", suffixes=("", "_flag"))
-                logger.info("Underperformers: merged flags (rows %d → %d).", before, len(work))
+                work = work.merge(flags, left_on=col_cluster, right_on="cluster_id", how="left", suffixes=("", "_flag"))
         except Exception as e:
             logger.warning(f"Underperformers: merge with flags failed: {e}")
 
-    # Volume gating (prefer impressions; else clicks; else none)
+    # Volume gating
     if col_impr and col_impr in work.columns:
         work = work[work[col_impr].fillna(0) >= min_impr].copy()
         gate_desc = f"≥{min_impr} impressions"
@@ -407,24 +395,20 @@ def _build_underperformers_section(
     if work.empty:
         return f"<p><em>No underperformers above volume thresholds ({gate_desc}).</em></p>", None
 
-    # Deltas
+    # Δ metrics
     work["roas_delta"] = work[col_roas] - work[col_roas_base]
     if col_ctr and col_ctr_base:
         work["ctr_delta"] = work[col_ctr] - work[col_ctr_base]
     else:
         work["ctr_delta"] = np.nan
 
-    # Significance labels (if p-values exist)
-    if col_p_roas and col_p_roas in work.columns:
-        work["sig_roas"] = (work[col_p_roas] < alpha).map({True: "sig", False: "ns"})
-    else:
-        work["sig_roas"] = "n/a"
-    if col_p_ctr and col_p_ctr in work.columns:
-        work["sig_ctr"] = (work[col_p_ctr] < alpha).map({True: "sig", False: "ns"})
-    else:
-        work["sig_ctr"] = "n/a"
+    # Ensure ROAS Above flag exists + is boolean
+    if not col_roas_above or col_roas_above not in work.columns:
+        work["roas_above"] = work["roas_delta"] > 0
+        col_roas_above = "roas_above"
+    work[col_roas_above] = work[col_roas_above].astype(bool)
 
-    # Scoring: spend > clicks > impressions > delta-only
+    # Scoring: spend > clicks > impressions + negative ΔROAS
     if col_spend and col_spend in work.columns:
         score_base = work[col_spend].fillna(0)
     elif col_clicks and col_clicks in work.columns:
@@ -435,28 +419,23 @@ def _build_underperformers_section(
         score_base = pd.Series(0, index=work.index)
 
     neg = (-work["roas_delta"].fillna(0)).clip(lower=0)
-    sig_boost = (work.get("sig_roas", "n/a") == "sig").astype(int) * 0.25
-    work["bad_score"] = (score_base.rank(pct=True) * 0.60) + (neg.rank(pct=True) * 0.40) + sig_boost
+    work["bad_score"] = (score_base.rank(pct=True) * 0.60) + (neg.rank(pct=True) * 0.40)
 
     # Pick underperformers
     mask = work["roas_delta"] < 0
     if col_roas_above and col_roas_above in work.columns:
-        # include any rows flagged as not above avg, if present
         mask = mask | (work[col_roas_above] == False)
     underperf = work[mask].copy()
-
     if underperf.empty:
         return f"<p><em>No underperformers matched filters ({gate_desc}).</em></p>", None
 
-    # 2) DEDUP FIX: keep one row per (cluster, brand), the worst (highest) bad_score
-    underperf = underperf.sort_values(["bad_score"], ascending=False)
-    dedup_keys = [k for k in [col_cluster, col_brand] if k]
-    underperf = underperf.drop_duplicates(subset=dedup_keys, keep="first")
+    # De-dup by (cluster, brand), keep worst
+    underperf = (underperf
+                 .sort_values(["bad_score"], ascending=False)
+                 .drop_duplicates(subset=[k for k in [col_cluster, col_brand] if k], keep="first")
+                 .head(top_n))
 
-    # Limit to top_n after de-dupe
-    underperf = underperf.head(top_n)
-
-    # Compact view
+    # Build compact table
     show_cols = [col_cluster, col_brand, col_roas, col_roas_base, "roas_delta"]
     for c in [col_spend, col_clicks, col_impr]:
         if c and c in underperf.columns and c not in show_cols:
@@ -467,12 +446,10 @@ def _build_underperformers_section(
                 show_cols.append(c)
     if col_is_above and col_is_above in underperf.columns: show_cols.append(col_is_above)
     if col_roas_above and col_roas_above in underperf.columns: show_cols.append(col_roas_above)
-    if "sig_roas" in underperf.columns: show_cols.append("sig_roas")
-    if "sig_ctr" in underperf.columns: show_cols.append("sig_ctr")
 
     small = underperf[[c for c in show_cols if c in underperf.columns]].copy()
 
-    # Rename & format
+    # Rename for display
     rename = {
         col_cluster: "Cluster",
         col_brand: "Brand",
@@ -485,47 +462,47 @@ def _build_underperformers_section(
         col_ctr: "CTR (win)" if col_ctr else None,
         col_ctr_base: "CTR Baseline" if col_ctr_base else None,
         "ctr_delta": "Δ CTR" if "ctr_delta" in small.columns else None,
-        "sig_roas": "Sig(ROAS)" if "sig_roas" in small.columns else None,
-        "sig_ctr": "Sig(CTR)" if "sig_ctr" in small.columns else None,
         col_roas_above: "ROAS Above Avg?" if col_roas_above else None,
         col_is_above: "Overall Above Avg?" if col_is_above else None,
     }
     rename = {k: v for k, v in rename.items() if k in small.columns and v}
     small = small.rename(columns=rename)
 
+    # Formatting
     def _fmt_pct_val(x):
         try:
             if pd.isna(x): return ""
             return f"{float(x):.2%}"
         except Exception:
             return ""
-    def _fmt_2(x):
+    def _fmt_roas_val(x):
         try:
             if pd.isna(x): return ""
-            return f"{float(x):,.2f}"
+            return f"{float(x):.2f}x"
         except Exception:
             return ""
+
     for c in list(small.columns):
         if "CTR" in c:
             small[c] = pd.to_numeric(small[c], errors="coerce").apply(_fmt_pct_val)
-        elif "ROAS" in c or c.startswith("Δ "):
-            small[c] = pd.to_numeric(small[c], errors="coerce").apply(_fmt_2)
-        elif "Spend" in c:
-            small[c] = pd.to_numeric(small[c], errors="coerce").apply(lambda v: "" if pd.isna(v) else f"${v:,.0f}")
+        elif "ROAS" in c and "Above Avg" not in c:
+            small[c] = pd.to_numeric(small[c], errors="coerce").apply(_fmt_roas_val)
+        elif "Above Avg" in c:
+            small[c] = small[c].map({True: "True", False: "False"}).fillna("")
 
-    # 3) Final safety: drop exact duplicate rows if any remain
     small = small.drop_duplicates()
 
     # Save CSV & render HTML
     csv_path = output_dir / "underperforming_clusters.csv"
     try:
+        csv_path.parent.mkdir(parents=True, exist_ok=True)
         small.to_csv(csv_path, index=False)
     except Exception as e:
         logger.warning(f"Underperformers: failed to write CSV {csv_path}: {e}")
         csv_path = None
 
     html_table = small.to_html(index=False, escape=False)
-    html_note = f"<p>Gate: {gate_desc}. Ranking: spend/click/impression-weighted negative ΔROAS (sig bonus if available).</p>"
+    html_note = f"<p>Gate: {gate_desc}. Ranking: spend/click/impression-weighted negative ΔROAS.</p>"
     return f"{html_note}\n{html_table}", csv_path
 
 def create_cluster_summary_data(clustered_df: pd.DataFrame, performance_df: pd.DataFrame):
