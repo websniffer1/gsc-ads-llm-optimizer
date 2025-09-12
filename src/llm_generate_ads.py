@@ -116,8 +116,8 @@ def _soft_clip(s: str, max_len: int) -> str:
 # --------------------------
 def _brand_tone(brand_code: str) -> str:
     return {
-        "1md": "scientific, trustworthy, benefit-oriented",
-        "lc": "holistic, gentle, approachable",
+        "1md": "authoritative, clinical, empathetic, direct-response",
+        "lc": "approachable authority, clinical clarity, wellness empathy",
         "tru": "luxurious, empowering, self-care focused",
         "ee": "direct, energetic, results-driven",
     }.get(str(brand_code).lower(), "professional and clear")
@@ -150,7 +150,7 @@ def _build_prompt(
         perf_insights.append("- Average ROAS — balance value with clear CTAs")
 
     return f"""
-You are a Google Ads expert creating ad copy for a health & wellness brand.
+You are a senior Google Ads mediabuyer creating ad copy for a health & wellness brand.
 
 Brand: {str(brand_code).upper()}
 Brand Voice: {tone}
@@ -170,6 +170,7 @@ Create ad copy that:
 2) Uses the brand voice consistently
 3) Improves historical metrics (higher CTR, sustainable ROAS)
 4) Includes relevant keywords where natural
+
 
 Respond ONLY with a compact JSON object:
 {{
@@ -279,9 +280,9 @@ def _fallback_ad(brand_code: str, queries: List[str]) -> dict:
 # --------------------------
 BRAND_LANDING = {
     "1md": "https://1md.org/",
-    "lc": "https://www.liveconscious.com/",
-    "tru": "https://trualchemy.co/",
-    "ee": "https://www.essentialelementsnutrition.com/",
+    "lc": "https://weliveconscious.com/",
+    "tru": "https://trualchemyskin.com/",
+    "ee": "https://essentialelementsnutrition.com/",
 }
 
 def generate_ads_for_clusters(
