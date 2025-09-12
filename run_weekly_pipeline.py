@@ -19,6 +19,8 @@ Improvements (this revision):
 - Machine-readable summary.json artifact
 - Subject line includes active brand/source filters
 - Optional --report-public-url override
+- **NEW:** Auto-decide whether to skip clustering based on drift/stability triggers (can be disabled)
+- **NEW:** Persist clustering decision into logs/run_*/summary.json for audit
 """
 
 import os
@@ -43,6 +45,7 @@ from pathlib import Path
 from datetime import datetime
 
 import numpy as np
+import pandas as pd  # NEW: used for auto-skip clustering triggers
 from filelock import FileLock, Timeout
 
 from langgraph.graph import StateGraph, END
@@ -106,6 +109,18 @@ def parse_args():
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--cluster-top-n", type=int, default=50, help="Top N clusters considered for ad gen by score")
     p.add_argument("--exclude-branded", action="store_true", help="Drop branded terms from candidate sets")
+
+    # === Auto clustering decision (NEW) ===
+    p.add_argument("--auto-skip-clustering", dest="auto_skip_clustering", action="store_true", default=True,
+                   help="Automatically skip clustering when drift/stability triggers do not fire (default: on)")
+    p.add_argument("--no-auto-skip-clustering", dest="auto_skip_clustering", action="store_false",
+                   help="Disable automatic skip decision (always honor explicit --skip-clustering only)")
+    p.add_argument("--new-qry-pct", type=float, default=0.08,
+                   help="Trigger: fraction of NEW queries in last ~28d (default 0.08)")
+    p.add_argument("--mix-drift-pct", type=float, default=0.15,
+                   help="Trigger: impression share from NEW/reactivated queries (default 0.15)")
+    p.add_argument("--stability-min", type=float, default=0.85,
+                   help="Trigger: min assignment stability (Jaccard) vs prior run (default 0.85)")
 
     # Email
     p.add_argument("--email-to", help="Comma/semicolon-separated recipients")
@@ -288,6 +303,208 @@ def _norm_list(s: str | None):
     return [x.strip() for x in re.split(r"[;,]", s) if x.strip()]
 
 # ----------------------------
+# Auto-skip clustering helpers (NEW)
+# ----------------------------
+def _find_latest_dir(base: Path, prefix: str) -> Path | None:
+    if not base.exists():
+        return None
+    cands = [p for p in base.iterdir() if p.is_dir() and p.name.startswith(prefix)]
+    return max(cands, key=lambda p: p.stat().st_mtime) if cands else None
+
+def _read_clusters(run_dir: Path) -> pd.DataFrame | None:
+    """
+    Try to read a (normalized_query, cluster_id) mapping from common artifacts under a run dir.
+    """
+    if not run_dir:
+        return None
+    for cand in [
+        run_dir / "output" / "cluster_assignments.parquet",
+        run_dir / "output" / "cluster_assignments.csv",
+        run_dir / "output" / "cluster_performance_summary.parquet",
+    ]:
+        if cand.exists():
+            try:
+                df = pd.read_csv(cand) if cand.suffix == ".csv" else pd.read_parquet(cand)
+                cols = {str(c).lower(): c for c in df.columns}
+                qcol = cols.get("normalized_query") or cols.get("query") or cols.get("term")
+                ccol = cols.get("cluster_id") or cols.get("cluster")
+                if qcol and ccol:
+                    out = df[[df.columns[df.columns.get_loc(qcol)], df.columns[df.columns.get_loc(ccol)]]].copy()
+                    out.columns = ["normalized_query", "cluster_id"]
+                    out = out.dropna().copy()
+                    out["normalized_query"] = out["normalized_query"].astype(str)
+                    return out
+            except Exception:
+                pass
+    return None
+
+def _read_recent_joined(output_root: Path) -> pd.DataFrame | None:
+    """
+    Recent joined extract used to compute new-query % and mix drift.
+    Expected columns: normalized_query, date, and one of impressions columns.
+    """
+    for cand in [
+        output_root / "output" / "joined_recent.parquet",
+        output_root / "output" / "joined_recent.csv",
+    ]:
+        if cand.exists():
+            try:
+                df = pd.read_csv(cand) if cand.suffix == ".csv" else pd.read_parquet(cand)
+                df.columns = [str(c).lower() for c in df.columns]
+                return df
+            except Exception:
+                pass
+    return None
+
+def _compute_triggers(output_root: Path) -> dict:
+    """
+    Returns dict with {last_run_dir, prev_run_dir, stability, new_qry_pct, mix_drift}.
+    If no prior run exists, values may be None; in that case we default to 'do not skip'.
+    """
+    logs_dir = output_root / "logs"
+    last_run = _find_latest_dir(logs_dir, "run_")
+    prev_run = None
+    if last_run:
+        others = [p for p in logs_dir.iterdir() if p.is_dir() and p.name.startswith("run_") and p != last_run]
+        prev_run = max(others, key=lambda p: p.stat().st_mtime) if others else None
+
+    cur_clusters = _read_clusters(last_run) if last_run else None
+    prev_clusters = _read_clusters(prev_run) if prev_run else None
+
+    # Stability via Jaccard on (query, cluster) tuples
+    stability = None
+    if cur_clusters is not None and prev_clusters is not None:
+        try:
+            cur_pairs = set(map(tuple, cur_clusters[["normalized_query", "cluster_id"]].itertuples(index=False, name=None)))
+            prev_pairs = set(map(tuple, prev_clusters[["normalized_query", "cluster_id"]].itertuples(index=False, name=None)))
+            union = len(cur_pairs | prev_pairs)
+            inter = len(cur_pairs & prev_pairs)
+            stability = (inter / union) if union else 1.0
+        except Exception:
+            stability = None
+
+    # New query % and mix drift from recent joined
+    joined = _read_recent_joined(output_root)
+    new_qry_pct, mix_drift = None, None
+    if joined is not None and "normalized_query" in joined.columns:
+        recent = joined.copy()
+        date_col = "date" if "date" in recent.columns else ("dt" if "dt" in recent.columns else None)
+        if date_col:
+            try:
+                recent[date_col] = pd.to_datetime(recent[date_col])
+                cutoff = pd.Timestamp.utcnow().normalize() - pd.Timedelta(days=28)
+                recent = recent[recent[date_col] >= cutoff].copy()
+            except Exception:
+                pass
+        recent["normalized_query"] = recent["normalized_query"].astype(str)
+
+        hist_seen = set(cur_clusters["normalized_query"]) if cur_clusters is not None else set()
+        recent_unique = set(recent["normalized_query"].unique())
+        new_queries = recent_unique - hist_seen if hist_seen else recent_unique
+        new_qry_pct = len(new_queries) / max(1, len(recent_unique))
+
+        impr_col = next((c for c in ["ads_impressions", "impressions", "gsc_impressions"] if c in recent.columns), None)
+        if impr_col:
+            recent["_is_new"] = recent["normalized_query"].isin(new_queries)
+            total_impr = pd.to_numeric(recent[impr_col], errors="coerce").fillna(0).sum()
+            new_impr = pd.to_numeric(recent.loc[recent["_is_new"], impr_col], errors="coerce").fillna(0).sum()
+            mix_drift = (new_impr / total_impr) if total_impr else 0.0
+
+    return {
+        "last_run_dir": str(last_run) if last_run else None,
+        "prev_run_dir": str(prev_run) if prev_run else None,
+        "stability": stability,
+        "new_qry_pct": new_qry_pct,
+        "mix_drift": mix_drift,
+    }
+
+def _decide_auto_skip(args_ns, output_root: Path) -> tuple[bool, dict]:
+    """
+    Returns (skip_clustering, decision_payload).
+    Policy: if NO triggers fire -> skip clustering. If we cannot compute triggers (e.g., first run) -> do NOT skip.
+    """
+    trig = _compute_triggers(output_root)
+    thresholds = {
+        "NEW_QRY_PCT": float(args_ns.new_qry_pct),
+        "MIX_DRIFT_PCT": float(args_ns.mix_drift_pct),
+        "STABILITY_MIN": float(args_ns.stability_min),
+    }
+
+    # If we lack any prior artifacts, default to run clustering (don't skip)
+    artifacts_missing = trig["last_run_dir"] is None
+    if artifacts_missing:
+        decision = {
+            "skip_clustering": False,
+            "reason": "No prior run artifacts; running clustering",
+        }
+    else:
+        fires = []
+        if trig["new_qry_pct"] is not None and trig["new_qry_pct"] >= thresholds["NEW_QRY_PCT"]:
+            fires.append(f"new_qry_pct {trig['new_qry_pct']:.3f} ≥ {thresholds['NEW_QRY_PCT']:.3f}")
+        if trig["mix_drift"] is not None and trig["mix_drift"] >= thresholds["MIX_DRIFT_PCT"]:
+            fires.append(f"mix_drift {trig['mix_drift']:.3f} ≥ {thresholds['MIX_DRIFT_PCT']:.3f}")
+        if trig["stability"] is not None and trig["stability"] < thresholds["STABILITY_MIN"]:
+            fires.append(f"stability {trig['stability']:.3f} < {thresholds['STABILITY_MIN']:.3f}")
+
+        if fires:
+            decision = {
+                "skip_clustering": False,
+                "reason": "Triggers fired: " + "; ".join(fires),
+            }
+        else:
+            decision = {
+                "skip_clustering": True,
+                "reason": "Triggers below thresholds",
+            }
+
+    payload = {
+        "decision": decision,
+        "thresholds": thresholds,
+        "triggers": trig,
+        "decided_at": datetime.utcnow().isoformat(timespec="seconds") + "Z",
+    }
+    return decision["skip_clustering"], payload
+
+
+def _find_reusable_cluster_path(output_root: Path) -> Path | None:
+    """
+    Locate a prior cluster assignments file we can reuse when skipping clustering.
+    Prefers the last run's manifest->artifacts.cluster_path, with sensible fallbacks.
+    """
+    logs_dir = output_root / "logs"
+    last_run = _find_latest_dir(logs_dir, "run_")
+    if not last_run:
+        return None
+
+    # 1) Try manifest.artifacts.cluster_path
+    man = last_run / "manifest.json"
+    if man.exists():
+        try:
+            data = json.loads(man.read_text(encoding="utf-8"))
+            p = (data.get("artifacts", {}) or {}).get("cluster_path")
+            if p and Path(p).exists():
+                return Path(p)
+        except Exception:
+            pass
+
+    # 2) Fallback candidates inside last run and top-level output/
+    candidates = [
+        last_run / "output" / "cluster_assignments.parquet",
+        last_run / "output" / "cluster_assignments.csv",
+        last_run / "output" / "cluster_map.parquet",
+        last_run / "output" / "cluster_map.csv",
+        output_root / "output" / "cluster_assignments.parquet",
+        output_root / "output" / "cluster_assignments.csv",
+        output_root / "output" / "cluster_map.parquet",
+        output_root / "output" / "cluster_map.csv",
+    ]
+    for c in candidates:
+        if c.exists():
+            return c
+
+    return None
+
+# ----------------------------
 # Graph builder
 # ----------------------------
 def build_graph(logs_dir: Path):
@@ -401,6 +618,32 @@ def main():
     for sub in ("output", "reports", "plots"):
         (run_dir / sub).mkdir(parents=True, exist_ok=True)
 
+    # === Auto-skip clustering (NEW) ===
+        # === Auto-skip clustering (NEW + reuse prior clusters) ===
+    clustering_decision = None
+    reuse_cluster_path: Path | None = None
+    if args_ns.auto_skip_clustering and not args_ns.skip_clustering:
+        try:
+            skip_auto, decision_payload = _decide_auto_skip(args_ns, root_dir)
+            clustering_decision = decision_payload
+            if skip_auto:
+                # Only skip if we can reuse a prior clusters file
+                reuse_cluster_path = _find_reusable_cluster_path(root_dir)
+                if reuse_cluster_path and reuse_cluster_path.exists():
+                    args_ns.skip_clustering = True
+                    logging.getLogger(__name__).info(
+                        "Auto-skip clustering: %s; reusing clusters at %s",
+                        decision_payload["decision"]["reason"], reuse_cluster_path
+                    )
+                else:
+                    logging.getLogger(__name__).info(
+                        "Auto-skip requested but no reusable clusters found; will run clustering."
+                    )
+            else:
+                logging.getLogger(__name__).info("Run clustering: %s", decision_payload["decision"]["reason"])
+        except Exception as e:
+            logging.getLogger(__name__).warning("Auto-skip decision failed (%s); proceeding without skip.", e)
+
     # Build graph
     app, cp_conn = build_graph(logs_dir)
 
@@ -415,6 +658,10 @@ def main():
         "logs_dir": str(logs_dir),
         "run_dir": str(run_dir),
         "errors": [],
+        # NEW: include decision in state for downstream/email/reporting if desired
+        "clustering_decision": clustering_decision,
+        "cluster_path": str(reuse_cluster_path) if reuse_cluster_path else None,  # NEW
+
     }
 
     # REQUIRED with SqliteSaver
@@ -598,8 +845,8 @@ def main():
             if not is_dry and not init_state["args"].get("no_email"):
                 # explicit extras
                 if init_state["args"].get("email_attach"):
-                    for p in init_state["args"]["email_attach"]:
-                        pp = Path(p)
+                    for pth in init_state["args"]["email_attach"]:
+                        pp = Path(pth)
                         if _maybe_attach(pp):
                             attach_paths.append(pp)
 
@@ -706,6 +953,8 @@ def main():
                         "n_clusters_above_threshold","n_ads_generated","n_ads_rejected"
                     )},
                     "errors": final_state.get("errors", []),
+                    # NEW: persist the auto-skip decision (from final_state if updated, else initial decision)
+                    "clustering_decision": final_state.get("clustering_decision") or clustering_decision,
                 }
                 summary_json.write_text(json.dumps(payload, indent=2), encoding="utf-8")
             except Exception:
