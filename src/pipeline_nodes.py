@@ -94,6 +94,21 @@ def _bootstrap_s3_env(cfg: dict | None) -> None:
 # -----------------------------
 # Storage helpers (S3 + local)
 # -----------------------------
+def _s3_exists(uri: str, *, storage_options: dict | None = None) -> bool:
+    """Return True if an s3:// object exists."""
+    try:
+        import fsspec
+        from urllib.parse import urlparse
+        storage_options = storage_options or {}
+        uri = _normalize_s3_uri(uri)
+        u = urlparse(uri)
+        if not (u.scheme and u.netloc):
+            return False
+        fs = fsspec.filesystem("s3", **storage_options)
+        path = (u.netloc + u.path).lstrip("/")
+        return fs.exists(path)
+    except Exception:
+        return False
 
 def _is_s3_uri(p: Optional[str]) -> bool:
     try:
@@ -435,39 +450,57 @@ def extract_node(state: PipelineState) -> Dict[str, Any]:
 
 def embed_node(state: PipelineState) -> Dict[str, Any]:
     """
-    If local output exists and --force-rebuild-embeddings is NOT set, reuse local embeddings.
-    Otherwise, generate (writes to S3 when configured).
+    Prefer S3 embeddings when available; otherwise reuse local (if present and not forced);
+    otherwise (re)generate. Mirrors to S3 if configured.
     """
     from types import SimpleNamespace
 
     args = state.get("args", {}) or {}
     force = bool(args.get("force_rebuild_embeddings", False))
 
+    # Optional toggles (env overrides are also supported)
+    prefer_s3 = bool(
+        args.get("prefer_s3_embeddings", True) or
+        os.getenv("PREFER_S3_EMBEDDINGS") in ("1", "true", "True")
+    )
+    require_s3 = bool(
+        args.get("require_s3_embeddings", False) or
+        os.getenv("REQUIRE_S3_EMBEDDINGS") in ("1", "true", "True")
+    )
+
     # Canonical local embeddings location (shared across runs)
     out_dir = Path(state.get("output_dir") or "output")
     out_dir.mkdir(parents=True, exist_ok=True)
     local_emb_path = out_dir / "query_embeddings.parquet"
 
-    s3_base, _, _ = _s3_base_from_state(state)
-    dest_uri_base = s3_base  # generate_embeddings knows how to write under .../output/
+    s3_base, _, storage_options = _s3_base_from_state(state)
+    s3_emb_uri = f"{s3_base}/output/query_embeddings.parquet" if s3_base else None
 
     try:
-        # Allow reuse only if local file exists and no force
+        # 1) Prefer S3 (unless force regenerate)
+        if s3_emb_uri and prefer_s3 and not force:
+            if _s3_exists(s3_emb_uri, storage_options=storage_options):
+                s3_emb_uri = _normalize_s3_uri(s3_emb_uri)
+                logger.info("Using embeddings from S3: %s", s3_emb_uri)
+                state["embedding_path"] = s3_emb_uri
+                return state
+            elif require_s3:
+                raise FileNotFoundError(
+                    f"require_s3_embeddings is set but missing: {s3_emb_uri}"
+                )
+
+        # 2) Reuse local if it exists and not forcing a rebuild
         if local_emb_path.exists() and not force:
             logger.info("Reusing existing local embeddings at %s.", local_emb_path)
             state["embedding_path"] = str(local_emb_path)
             return state
 
-        if force:
-            logger.info("--force-rebuild-embeddings provided: regenerating embeddings.")
-        else:
-            logger.info("Embeddings not found locally: generating.")
-
-        # Generate embeddings (writes to S3 when dest_uri_base is set)
+        # 3) Generate embeddings (writes to S3 when dest_uri_base is set)
+        logger.info("Generating embeddings (force=%s).", force)
         conn = get_snowflake_connection()
         try:
             ns = SimpleNamespace(**args)
-            new_path = generate_embeddings(out_dir, conn, args=ns, dest_uri_base=dest_uri_base)
+            new_path = generate_embeddings(out_dir, conn, args=ns, dest_uri_base=s3_base)
         finally:
             try:
                 if hasattr(conn, "close"):
@@ -857,6 +890,35 @@ def reporting_node(state: PipelineState) -> Dict[str, Any]:
         ads_df  = _ensure_df(_read_df_any(ads_path, storage_options=storage_options))
         clu_df  = _ensure_df(_read_df_any(clusters_path, storage_options=storage_options))
 
+        # --- NEW: Materialize local aliases expected by report helpers ---
+        alias_dir = Path(run_dir) / "output"
+        alias_dir.mkdir(parents=True, exist_ok=True)
+
+        # Always try to write the local alias parquet so "Underperformers" logic can read it
+        alias_perf = alias_dir / "cluster_performance_summary.parquet"
+        try:
+            if not perf_df.empty:
+                perf_df.to_parquet(alias_perf, index=False)
+                logger.info("Reporting: wrote local alias %s (rows=%d)", alias_perf, len(perf_df))
+        except Exception as e:
+            logger.warning("Reporting: failed to write local alias perf summary: %s", e)
+
+        # Helpful additional aliases some report sections expect
+        alias_ads_csv = alias_dir / "llm_ad_recommendations.csv"
+        try:
+            if not ads_df.empty:
+                ads_df.to_csv(alias_ads_csv, index=False)
+        except Exception as e:
+            logger.warning("Reporting: failed to write local alias ads CSV: %s", e)
+
+        alias_clusters = alias_dir / "clusters.parquet"
+        try:
+            if not clu_df.empty:
+                clu_df.to_parquet(alias_clusters, index=False)
+        except Exception as e:
+            logger.warning("Reporting: failed to write local alias clusters parquet: %s", e)
+        # ------------------------------------------------------------------
+
         # === Build cluster_data dict so "Top Performing Clusters" gets sample queries ===
         cluster_data_dict = create_cluster_summary_data(clu_df, perf_df)
 
@@ -907,7 +969,8 @@ def reporting_node(state: PipelineState) -> Dict[str, Any]:
         # Mirror to S3
         if s3_base and state.get("report_path"):
             s3_report_uri = f"{s3_base}/reports/{Path(state['report_path']).name}"
-            _mirror_file_to_s3(Path(state["report_path"]), s3_report_uri, storage_options=_s3_storage_options_from_cfg(state.get("cfg")))
+            _mirror_file_to_s3(Path(state["report_path"]), s3_report_uri,
+                               storage_options=_s3_storage_options_from_cfg(state.get("cfg")))
     except Exception as e:
         state.setdefault("errors", []).append(f"Reporting failed: {e}")
         logger.exception("Reporting failed")

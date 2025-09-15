@@ -1,3 +1,4 @@
+# src/data_extract.py
 import snowflake.connector
 import pandas as pd
 import logging
@@ -14,12 +15,74 @@ from src.config import (
     SNOWFLAKE_ROLE, SNOWFLAKE_AUTH
 )
 
-_VALID_IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-
 logger = logging.getLogger(__name__)
 
+_VALID_IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
 # ---------------------------
-# Helpers
+# S3 helpers
+# ---------------------------
+
+def _normalize_s3_uri(uri: str) -> str:
+    if not uri:
+        return uri
+    s = str(uri).replace("\\", "/")
+    return re.sub(r"^s3:/*", "s3://", s, flags=re.IGNORECASE)
+
+def _load_s3_cfg():
+    """
+    Reads optional S3 config from connections.toml if present.
+    Expected structure:
+      [s3]
+      s3_base="s3://bucket/prefix"
+      aws_access_key_id="..."
+      aws_secret_access_key="..."
+      aws_session_token="..."    # optional
+      region="us-east-1"         # optional
+      profile="..."              # optional, for s3fs default chain
+    """
+    cfg_path = Path(__file__).parent.parent / "connections.toml"
+    if not cfg_path.exists():
+        return {}
+    try:
+        import toml
+        return toml.load(cfg_path).get("s3", {}) or {}
+    except Exception:
+        return {}
+
+def _s3_storage_options() -> tuple[str | None, dict]:
+    """
+    Returns (s3_base, storage_options) for pandas/fsspec.
+    Precedence for s3_base: ENV S3_BASE_URI -> connections.toml [s3].s3_base.
+    """
+    s3_cfg = _load_s3_cfg()
+    s3_base = os.getenv("S3_BASE_URI") or s3_cfg.get("s3_base")
+    if s3_base:
+        s3_base = _normalize_s3_uri(s3_base).rstrip("/")
+
+    key = os.getenv("AWS_ACCESS_KEY_ID") or s3_cfg.get("aws_access_key_id")
+    secret = os.getenv("AWS_SECRET_ACCESS_KEY") or s3_cfg.get("aws_secret_access_key")
+    token = os.getenv("AWS_SESSION_TOKEN") or s3_cfg.get("aws_session_token")
+    region = os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION") or s3_cfg.get("region")
+
+    storage_options: dict = {}
+    if key and secret:
+        storage_options["key"] = key
+        storage_options["secret"] = secret
+        if token:
+            storage_options["token"] = token
+    if region:
+        storage_options.setdefault("client_kwargs", {})["region_name"] = region
+
+    # If a profile is configured and no static keys, let s3fs use the profile via env
+    profile = s3_cfg.get("profile")
+    if profile and not (key and secret):
+        os.environ.setdefault("AWS_PROFILE", str(profile))
+
+    return s3_base, storage_options
+
+# ---------------------------
+# General helpers
 # ---------------------------
 
 def validate_identifier(name: str) -> str:
@@ -142,7 +205,8 @@ def extract_from_snowflake(args, conn=None, *, output_dir: Path = Path("output")
     Steps:
       1) Build / refresh CORE.SANDBOX.JOINED_GSC_ADS by executing sql/join_gsc_ads.sql (CTAS).
       2) SELECT from the freshly built table with filters (date range, brands, sources).
-      3) Save to Parquet and return the path.
+      3) Save to Parquet (local), and if configured, also write to S3 under <S3_BASE>/output/.
+         Returns the LOCAL parquet path for downstream compatibility.
     """
     # Ensure a connection
     conn = conn or get_snowflake_connection()
@@ -190,12 +254,22 @@ def extract_from_snowflake(args, conn=None, *, output_dir: Path = Path("output")
             logger.warning("No data was fetched from Snowflake after executing join_gsc_ads.sql.")
             return None
 
-        # (3) Save to file
+        # (3) Save locally
         output_dir = Path(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
         parquet_path = output_dir / "full_joined_ads_data.parquet"
         df.to_parquet(parquet_path, index=False)
-        logger.info(f"Data saved to {parquet_path}")
+        logger.info(f"Data saved locally to {parquet_path}")
+
+        # (3b) Also write to S3 if configured
+        s3_base, storage_options = _s3_storage_options()
+        if s3_base:
+            s3_uri = _normalize_s3_uri(f"{s3_base}/output/full_joined_ads_data.parquet")
+            try:
+                df.to_parquet(s3_uri, index=False, storage_options=storage_options)
+                logger.info("Data mirrored to S3: %s", s3_uri)
+            except Exception as e:
+                logger.warning("Failed to write full_joined_ads_data.parquet to S3 (%s): %s", s3_uri, e)
 
         return parquet_path
 
