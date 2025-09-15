@@ -16,6 +16,11 @@ concurrency:
 jobs:
   run:
     runs-on: ubuntu-latest
+    env:
+      # Make S3 config available to all steps
+      S3_BASE_URI: ${{ secrets.S3_BASE_URI }}      # e.g. s3://snowfstage/gsc-ads-llm-optimizer
+      AWS_REGION:  ${{ secrets.AWS_REGION }}       # e.g. us-east-1
+      PREFER_S3_EMBEDDINGS: "1"                    # optional toggle from embed_node patch
 
     steps:
       - name: Check out repo
@@ -24,8 +29,17 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.10'   # safe for CI runtime (dev-only IPython stays local)
+          python-version: '3.10'
           cache: 'pip'
+
+      # Configure AWS using access keys stored in Secrets (no OIDC)
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token:     ${{ secrets.AWS_SESSION_TOKEN }}  # omit if not using STS
+          aws-region:            ${{ env.AWS_REGION }}
 
       - name: Install runtime deps
         run: |
@@ -35,6 +49,16 @@ jobs:
           else
             pip install -r requirements.txt
           fi
+          # Ensure S3 IO deps (no-op if already present)
+          pip install "s3fs>=2024.3.1" "pyarrow>=15"
+
+      # Quick sanity checks so failures are obvious in logs
+      - name: Verify S3 access
+        run: |
+          echo "S3_BASE_URI=$S3_BASE_URI"
+          aws sts get-caller-identity
+          aws s3 ls "$S3_BASE_URI" || true
+          aws s3 ls "$S3_BASE_URI/output" || true
 
       - name: Run weekly pipeline (map secrets -> CLI/env)
         env:
@@ -53,6 +77,11 @@ jobs:
           SMTP_PASS: ${{ secrets.SMTP_PASS }}   # used by --smtp-pass-env SMTP_PASS
           CLAUDE_API_KEY: ${{ secrets.CLAUDE_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+
+          # S3 envs used by the app (propagate from job env)
+          S3_BASE_URI: ${{ env.S3_BASE_URI }}
+          AWS_REGION:  ${{ env.AWS_REGION }}
+          PREFER_S3_EMBEDDINGS: ${{ env.PREFER_S3_EMBEDDINGS }}
 
           # Optional: keep artifacts under workspace
           OUTPUT_ROOT: ${{ github.workspace }}
