@@ -74,7 +74,7 @@ jobs:
           # Email / LLM / misc envs
           SMTP_HOST: ${{ secrets.SMTP_HOST }}
           SMTP_USER: ${{ secrets.SMTP_USER }}
-          SMTP_PASS: ${{ secrets.SMTP_PASS }}   # used by --smtp-pass-env SMTP_PASS
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}   # used by --smtp-password-env SMTP_PASSWORD
           CLAUDE_API_KEY: ${{ secrets.CLAUDE_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
 
@@ -97,7 +97,7 @@ jobs:
             --smtp-host "$SMTP_HOST" \
             --smtp-port 587 \
             --smtp-user "$SMTP_USER" \
-            --smtp-pass-env SMTP_PASS \
+            --smtp-pass-env SMTP_PASSWORD \
             --email-subject-prefix "[Ads Weekly]" \
             --cluster-top-n 50 \
             --max-queries-per-cluster 100 \

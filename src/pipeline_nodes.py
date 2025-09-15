@@ -225,6 +225,23 @@ def _s3_base_from_state(state: PipelineState) -> Tuple[Optional[str], bool, dict
     storage_options = _s3_storage_options_from_cfg(cfg)
     return (s3_base, no_local, storage_options)
 
+def _materialize_if_s3(path_in: str | Path | None, local_dest: Path, *, storage_options: dict | None = None) -> Optional[str]:
+    """If `path_in` is s3://..., download to `local_dest` and return its str path; else return the original path."""
+    if not path_in:
+        return None
+    p = str(path_in)
+    try:
+        if _is_s3_uri(p):
+            df = pd.read_parquet(p, storage_options=storage_options or {})
+            local_dest.parent.mkdir(parents=True, exist_ok=True)
+            df.to_parquet(local_dest, index=False)
+            logger.info("Downloaded %s -> %s", p, local_dest)
+            return str(local_dest)
+        return p
+    except Exception as e:
+        logger.warning("Failed to materialize %s to %s: %s", p, local_dest, e)
+        return None
+
 # -----------------------------
 # Generic helpers (IO / utils)
 # -----------------------------
@@ -618,12 +635,21 @@ def performance_node(state: PipelineState) -> Dict[str, Any]:
         if not raw_path:
             raise FileNotFoundError("performance_node: raw_path missing; extraction failed upstream")
         if not cluster_path:
-            logger.warning("performance_node: cluster_path missing; skipping performance")
-            return state
+            # try default S3 location as last resort
+            if s3_base:
+                cluster_path = f"{s3_base}/output/clusters.parquet"
+                logger.info("performance_node: cluster_path missing; trying default S3: %s", cluster_path)
+            else:
+                raise FileNotFoundError("performance_node: cluster_path missing and no S3 base to fall back to")
+
+        # Ensure local copy of clusters for performance.py (it expects local filesystem)
+        cluster_local = _materialize_if_s3(cluster_path, out_dir / "clusters.parquet", storage_options=storage_options)
+        if not cluster_local or not Path(cluster_local).exists():
+            raise FileNotFoundError(f"clusters_path not found: {cluster_path}")
 
         perf_df, flags_df, summary_df = run_performance_analysis(
             raw_path=raw_path,
-            clusters_path=cluster_path,
+            clusters_path=cluster_local,
             hist_days=int(args.get("hist_days", 90)),
             brand_weight=float(args.get("brand_weight", 0.5)),
             alpha=float(args.get("alpha", 0.05)),
