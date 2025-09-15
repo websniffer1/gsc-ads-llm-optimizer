@@ -261,20 +261,20 @@ def _parquet_rowcount(p: Path | str) -> int:
         except Exception:
             return 0
 
-def _read_df_any(p: Path | str | None, *, storage_options: dict | None = None) -> pd.DataFrame | None:
+def _read_df_any(p: Path | str | None, *, storage_options: dict | None = None, columns: list[str] | None = None) -> pd.DataFrame | None:
     if not p:
         return None
     p_str = str(p)
     try:
         if _is_s3_uri(p_str):
-            p_str = _normalize_s3_uri(p_str)
+            p_str = p_str.replace("\\", "/")
             if p_str.lower().endswith(".parquet"):
-                return pd.read_parquet(p_str, storage_options=storage_options or {})
+                return pd.read_parquet(p_str, columns=columns, storage_options=storage_options or {})
             return pd.read_csv(p_str, storage_options=storage_options or {})
-        # local
-        if p_str.lower().endswith(".parquet"):
-            return pd.read_parquet(p_str)
-        return pd.read_csv(p_str)
+        else:
+            if p_str.lower().endswith(".parquet"):
+                return pd.read_parquet(p_str, columns=columns)
+            return pd.read_csv(p_str)
     except Exception as e:
         logger.warning("Failed to read %s: %s", p_str, e)
         return None
@@ -716,8 +716,16 @@ def ad_generation_node(state: PipelineState) -> Dict[str, Any]:
             raise FileNotFoundError("cluster_path missing for ad generation")
 
         # --- Load inputs (S3/local aware) ---
-        clusters_df = _read_df_any(clusters_path, storage_options=storage_options)
-        summary_df  = _read_df_any(cluster_summary_path, storage_options=storage_options)
+        # --- Load inputs (SKINNY READS) ---
+        clusters_df = _read_df_any(
+            clusters_path,
+            storage_options=storage_options,
+            columns=["cluster_id","brand_code","source","normalized_query","query","search_query"]
+        )
+        summary_df  = _read_df_any(
+            cluster_summary_path,
+            storage_options=storage_options
+        )
 
         logger.info("AdGen: clusters_df columns: %s", list(clusters_df.columns) if clusters_df is not None else None)
         logger.info("AdGen: summary_df columns: %s", list(summary_df.columns) if summary_df is not None else None)

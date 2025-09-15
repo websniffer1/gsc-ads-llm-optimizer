@@ -1,5 +1,6 @@
 # src/llm_generate_ads.py
 from __future__ import annotations
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout
 
 import json
 import re
@@ -111,6 +112,22 @@ _gemini = (
 # --------------------------
 # Utilities
 # --------------------------
+
+LLM_TIMEOUT_SEC = float(os.getenv("ADGEN_LLM_TIMEOUT", "10"))
+LLM_ENABLED = os.getenv("ADGEN_LLM", "on").lower() not in {"0","off","false"}
+
+def _call_llm_safe(prompt: str) -> Optional[dict]:
+    if not LLM_ENABLED:
+        return None
+    try:
+        with ThreadPoolExecutor(max_workers=1) as ex:
+            fut = ex.submit(_call_llm, prompt)
+            return fut.result(timeout=LLM_TIMEOUT_SEC)
+    except FuturesTimeout:
+        return None
+    except Exception:
+        return None
+ 
 def _read_any(p: Path | str) -> pd.DataFrame:
     """
     S3- and CSV/Parquet-aware reader. Uses s3fs if needed.
@@ -438,7 +455,7 @@ def generate_ads_for_clusters(
 
         # Build prompt and call LLM (with offline fallback)
         prompt = _build_prompt(queries, brand_code or "brand", avg_ctr if not math.isnan(avg_ctr) else 0.0, avg_roas if not math.isnan(avg_roas) else 0.0, ctr_flag, roas_flag)
-        result = _call_llm(prompt) or _fallback_ad(brand_code or "brand", queries)
+        result = _call_llm_safe(prompt) or _fallback_ad(brand_code or "brand", queries)
 
         # Normalize to standard columns
         ad_group_name = str(result.get("ad_group_name", f"{(brand_code or 'Brand').upper()} - Cluster {cid}"))[:80]
