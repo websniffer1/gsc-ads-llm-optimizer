@@ -1,11 +1,12 @@
+# src/llm_generate_ads.py
 from __future__ import annotations
 
 import json
 import re
+import math
 from pathlib import Path
 from typing import Dict, List, Any, Optional, Tuple
 
-import math
 import numpy as np
 import pandas as pd
 
@@ -33,7 +34,7 @@ except Exception:
 
 
 # --------------------------
-# API keys loader (safe if missing)
+# API keys + S3 options loader
 # --------------------------
 def load_api_keys():
     import toml
@@ -45,6 +46,55 @@ def load_api_keys():
         config.get("claude", {}).get("api_key"),
         config.get("gemini", {}).get("api_key2"),
     )
+
+def _aws_storage_options_from_connections() -> dict:
+    """
+    Read optional AWS creds from connections.toml [s3] or env.
+    Returns dict suitable for pandas/fsspec 'storage_options'.
+    """
+    opts: dict = {}
+    key = None
+    secret = None
+    token = None
+    region = None
+    try:
+        import toml
+        cfg_path = Path(__file__).parent.parent / "connections.toml"
+        if cfg_path.exists():
+            cfg = toml.load(cfg_path)
+            s3 = cfg.get("s3", {}) or {}
+            key = s3.get("aws_access_key_id")
+            secret = s3.get("aws_secret_access_key")
+            token = s3.get("aws_session_token")
+            region = s3.get("region")
+    except Exception:
+        pass
+
+    key = key or os.getenv("AWS_ACCESS_KEY_ID")
+    secret = secret or os.getenv("AWS_SECRET_ACCESS_KEY")
+    token = token or os.getenv("AWS_SESSION_TOKEN")
+    region = region or os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION")
+
+    if key and secret:
+        opts["key"] = key
+        opts["secret"] = secret
+        if token:
+            opts["token"] = token
+    if region:
+        opts.setdefault("client_kwargs", {})["region_name"] = region
+    return opts
+
+import os
+import re as _re
+
+def _is_s3_url(p: str | Path) -> bool:
+    s = str(p)
+    return s.lower().startswith(("s3://", "s3a://"))
+
+def _normalize_s3_url(p: str | Path) -> str:
+    s = str(p).replace("\\", "/")
+    s = _re.sub(r"^s3:/*", "s3://", s, flags=_re.IGNORECASE)
+    return s
 
 _claude_key, _gemini_key = load_api_keys()
 
@@ -62,10 +112,20 @@ _gemini = (
 # Utilities
 # --------------------------
 def _read_any(p: Path | str) -> pd.DataFrame:
-    p = Path(p)
-    if p.suffix.lower() == ".parquet":
-        return pd.read_parquet(p)
-    return pd.read_csv(p)
+    """
+    S3- and CSV/Parquet-aware reader. Uses s3fs if needed.
+    """
+    s = str(p)
+    storage_options = _aws_storage_options_from_connections()
+    if _is_s3_url(s):
+        s = _normalize_s3_url(s)
+        if s.lower().endswith(".parquet"):
+            return pd.read_parquet(s, storage_options=storage_options)
+        return pd.read_csv(s, storage_options=storage_options)
+    # local
+    if s.lower().endswith(".parquet"):
+        return pd.read_parquet(s)
+    return pd.read_csv(s)
 
 def _clean_queries(queries, max_queries=100) -> List[str]:
     uniq = list(dict.fromkeys(
@@ -170,7 +230,6 @@ Create ad copy that:
 2) Uses the brand voice consistently
 3) Improves historical metrics (higher CTR, sustainable ROAS)
 4) Includes relevant keywords where natural
-
 
 Respond ONLY with a compact JSON object:
 {{
@@ -300,13 +359,13 @@ def generate_ads_for_clusters(
 
     Returns:
       ads_df: rows with columns
-        ['cluster_id','brand_code','headline_1','headline_2','description',
-         'headline_1_full','headline_2_full','description_full',
-         'ad_group_name','negatives','final_url','path1','path2','sample_queries',
+        ['cluster_id','brand_code','ad_group_name','headline_1','headline_2',
+         'descriptions_full','headline_1_full','headline_2_full',
+         'negatives','final_url','path1','path2','sample_queries',
          'ctr','roas','ctr_flag','roas_flag']
       rejected_df: rows with ['cluster_id','reason']
     """
-    # Load inputs
+    # Load inputs (S3-aware)
     summary = _read_any(cluster_summary_path)
     clusters = _read_any(clusters_path)
 
@@ -390,13 +449,16 @@ def generate_ads_for_clusters(
 
         headline_1 = _soft_clip(h1_full, 30)
         headline_2 = _soft_clip(h2_full, 30)
-        description = _soft_clip(desc_full, 90)
+        # Produce only the full description; pipeline will keep 'descriptions_full'
+        descriptions_full = _soft_clip(desc_full, 90)
+
         negatives = result.get("negatives", [])
         negatives_str = "; ".join(map(str, negatives)) if isinstance(negatives, list) else str(negatives)
 
         # Display paths (cosmetic), 15 chars each
-        path1 = re.sub(r"[^a-z0-9-]", "", (queries[0] if queries else "shop").lower().replace(" ", "-"))[:15]
-        path2 = re.sub(r"[^a-z0-9-]", "", (queries[1] if len(queries) > 1 else "best-sellers").lower().replace(" ", "-"))[:15]
+        import re as rx
+        path1 = rx.sub(r"[^a-z0-9-]", "", (queries[0] if queries else "shop").lower().replace(" ", "-"))[:15]
+        path2 = rx.sub(r"[^a-z0-9-]", "", (queries[1] if len(queries) > 1 else "best-sellers").lower().replace(" ", "-"))[:15]
 
         # Final URL (real landing). Use brand home unless you have per-cluster mapping.
         base_url = BRAND_LANDING.get((brand_code or "").lower(), "https://example.com/")
@@ -408,10 +470,9 @@ def generate_ads_for_clusters(
             "ad_group_name": ad_group_name,
             "headline_1": headline_1,
             "headline_2": headline_2,
-            "description": description,
+            "descriptions_full": descriptions_full,
             "headline_1_full": h1_full,
             "headline_2_full": h2_full,
-            "description_full": desc_full,
             "negatives": negatives_str,
             "final_url": final_url,
             "path1": path1,

@@ -47,6 +47,8 @@ from datetime import datetime
 import numpy as np
 import pandas as pd  # NEW: used for auto-skip clustering triggers
 from filelock import FileLock, Timeout
+from src.config import get_pipeline_config, apply_aws_env, get_storage_config
+
 
 from langgraph.graph import StateGraph, END
 from langgraph.checkpoint.sqlite import SqliteSaver
@@ -133,6 +135,12 @@ def parse_args():
     p.add_argument("--email-attach", nargs="*", help="Extra files to attach (paths)")
     p.add_argument("--email-test", action="store_true", help="Send a quick test email and exit.")
     p.add_argument("--report-public-url", help="Override public URL for the report if available")
+
+    p.add_argument("--s3-bucket", help="S3 bucket for primary outputs (no s3:// prefix)")
+    p.add_argument("--s3-prefix", default="ads-weekly", help="S3 key prefix (folder) for this pipeline")
+    p.add_argument("--no-local-output", action="store_true",
+                  help="Do not persist embeddings/vector/cluster artifacts to local disk")
+
 
     # Concurrency
     p.add_argument("--lock-timeout-sec", type=int, default=3, help="Seconds to wait for the pipeline lock")
@@ -318,8 +326,8 @@ def _read_clusters(run_dir: Path) -> pd.DataFrame | None:
     if not run_dir:
         return None
     for cand in [
-        run_dir / "output" / "cluster_assignments.parquet",
-        run_dir / "output" / "cluster_assignments.csv",
+        run_dir / "output" / "clusters.parquet",
+        run_dir / "output" / "clusters.csv",
         run_dir / "output" / "cluster_performance_summary.parquet",
     ]:
         if cand.exists():
@@ -489,12 +497,12 @@ def _find_reusable_cluster_path(output_root: Path) -> Path | None:
 
     # 2) Fallback candidates inside last run and top-level output/
     candidates = [
-        last_run / "output" / "cluster_assignments.parquet",
-        last_run / "output" / "cluster_assignments.csv",
+        last_run / "output" / "clusters.parquet",
+        last_run / "output" / "clusters.csv",
         last_run / "output" / "cluster_map.parquet",
         last_run / "output" / "cluster_map.csv",
-        output_root / "output" / "cluster_assignments.parquet",
-        output_root / "output" / "cluster_assignments.csv",
+        output_root / "output" / "clusters.parquet",
+        output_root / "output" / "clusters.csv",
         output_root / "output" / "cluster_map.parquet",
         output_root / "output" / "cluster_map.csv",
     ]
@@ -548,6 +556,7 @@ def build_graph(logs_dir: Path):
 def main():
     args_ns = parse_args()
     _validate_args(args_ns)
+    apply_aws_env()
     is_dry = bool(args_ns.dry_run)
 
     # Determinism
@@ -647,6 +656,12 @@ def main():
     # Build graph
     app, cp_conn = build_graph(logs_dir)
 
+    # S3 destinations
+    s3_enabled = bool(getattr(args_ns, "s3_bucket", None))
+    s3_base = f"s3://{args_ns.s3_bucket}/{args_ns.s3_prefix}/{run_id}" if s3_enabled else None
+    s3_latest = f"s3://{args_ns.s3_bucket}/{args_ns.s3_prefix}/latest" if s3_enabled else None
+
+
     # Initial state
     init_state: PipelineState = {
         "args": vars(args_ns),
@@ -658,6 +673,10 @@ def main():
         "logs_dir": str(logs_dir),
         "run_dir": str(run_dir),
         "errors": [],
+        # S3 routing
+        "s3_base": s3_base,          # e.g., s3://bucket/ads-weekly/weekly-20250912_130000
+        "s3_latest": s3_latest,      # e.g., s3://bucket/ads-weekly/latest
+        "no_local_output": bool(getattr(args_ns, "no_local_output", False)),
         # NEW: include decision in state for downstream/email/reporting if desired
         "clustering_decision": clustering_decision,
         "cluster_path": str(reuse_cluster_path) if reuse_cluster_path else None,  # NEW

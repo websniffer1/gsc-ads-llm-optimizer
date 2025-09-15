@@ -3,12 +3,14 @@ from __future__ import annotations
 import logging
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, Any
+from typing import Dict, Any, Optional, Tuple
 
 import shutil
 import pandas as pd
 import numpy as np
 import csv
+import os
+import re
 
 from src.pipeline_state import PipelineState
 from src.config import get_pipeline_config
@@ -25,7 +27,191 @@ from src.llm_generate_ads import generate_ads_for_clusters
 logger = logging.getLogger(__name__)
 
 # -----------------------------
-# Helpers (IO / compat / utils)
+# S3 config helpers
+# -----------------------------
+
+def _cfg_get_s3(cfg: dict | None) -> dict:
+    try:
+        if not isinstance(cfg, dict):
+            return {}
+        return cfg.get("s3", {}) or {}
+    except Exception:
+        return {}
+
+def _s3_storage_options_from_cfg(cfg: dict | None) -> dict:
+    """
+    Build fsspec/pandas storage_options for S3 paths from config.
+    Supports either explicit key/secret, session token, or bare (env/IAM).
+    """
+    s3 = _cfg_get_s3(cfg)
+    opts: dict[str, Any] = {}
+    key     = s3.get("aws_access_key_id") or os.getenv("AWS_ACCESS_KEY_ID")
+    secret  = s3.get("aws_secret_access_key") or os.getenv("AWS_SECRET_ACCESS_KEY")
+    token   = s3.get("aws_session_token") or os.getenv("AWS_SESSION_TOKEN")
+    region  = s3.get("region") or os.getenv("AWS_DEFAULT_REGION") or os.getenv("AWS_REGION")
+
+    # For s3fs, common keys are 'key', 'secret', 'token', 'client_kwargs'
+    if key and secret:
+        opts["key"] = key
+        opts["secret"] = secret
+        if token:
+            opts["token"] = token
+
+    # region is best expressed via client_kwargs
+    if region:
+        opts.setdefault("client_kwargs", {})["region_name"] = region
+
+    # Optional: profile support (lets s3fs pick up credentials from a named profile)
+    profile = s3.get("profile") or os.getenv("AWS_PROFILE")
+    if profile and not (key and secret):
+        # s3fs will honor AWS_PROFILE from env; set it if provided
+        os.environ.setdefault("AWS_PROFILE", profile)
+
+    return opts
+
+def _bootstrap_s3_env(cfg: dict | None) -> None:
+    """
+    Best-effort environment bootstrap so boto/s3fs have creds if not already set.
+    We DO NOT override existing env vars.
+    """
+    s3 = _cfg_get_s3(cfg)
+    if not s3:
+        return
+
+    # Only set if missing
+    if s3.get("aws_access_key_id") and not os.getenv("AWS_ACCESS_KEY_ID"):
+        os.environ["AWS_ACCESS_KEY_ID"] = str(s3.get("aws_access_key_id"))
+    if s3.get("aws_secret_access_key") and not os.getenv("AWS_SECRET_ACCESS_KEY"):
+        os.environ["AWS_SECRET_ACCESS_KEY"] = str(s3.get("aws_secret_access_key"))
+    if s3.get("aws_session_token") and not os.getenv("AWS_SESSION_TOKEN"):
+        os.environ["AWS_SESSION_TOKEN"] = str(s3.get("aws_session_token"))
+    if s3.get("region"):
+        os.environ.setdefault("AWS_DEFAULT_REGION", str(s3.get("region")))
+        os.environ.setdefault("AWS_REGION", str(s3.get("region")))
+    if s3.get("profile"):
+        os.environ.setdefault("AWS_PROFILE", str(s3.get("profile")))
+
+# -----------------------------
+# Storage helpers (S3 + local)
+# -----------------------------
+
+def _is_s3_uri(p: Optional[str]) -> bool:
+    try:
+        return bool(p) and str(p).lower().startswith(("s3://", "s3a://"))
+    except Exception:
+        return False
+
+def _normalize_s3_uri(uri: str) -> str:
+    """
+    Fix Windows-style backslashes and odd 's3:' prefixes.
+    """
+    if not uri:
+        return uri
+    s = str(uri).replace("\\", "/")
+    s = re.sub(r"^s3:/*", "s3://", s, flags=re.IGNORECASE)
+    return s
+
+def _ensure_parent_dir(path: Path):
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        pass
+
+def _write_df_local(df: Optional[pd.DataFrame], path: Path) -> Optional[Path]:
+    if df is None or df.empty:
+        return None
+    try:
+        _ensure_parent_dir(path)
+        if path.suffix.lower() == ".parquet":
+            df.to_parquet(path, index=False)
+        elif path.suffix.lower() == ".csv":
+            df.to_csv(path, index=False, quoting=csv.QUOTE_ALL)
+        else:
+            # default parquet
+            path = path.with_suffix(".parquet")
+            df.to_parquet(path, index=False)
+        return path
+    except Exception as e:
+        logger.warning("Local write failed for %s: %s", path, e)
+        return None
+
+def _write_df_s3(df: Optional[pd.DataFrame], uri: Optional[str], *, storage_options: dict | None = None) -> Optional[str]:
+    if df is None or df.empty or not uri:
+        return None
+    try:
+        storage_options = storage_options or {}
+        uri = _normalize_s3_uri(uri)
+        if uri.lower().endswith(".parquet"):
+            df.to_parquet(uri, index=False, storage_options=storage_options)
+        elif uri.lower().endswith(".csv"):
+            df.to_csv(uri, index=False, quoting=csv.QUOTE_ALL, storage_options=storage_options)
+        else:
+            parquet_uri = uri + ".parquet" if not uri.lower().endswith(".parquet") else uri
+            df.to_parquet(parquet_uri, index=False, storage_options=storage_options)
+            uri = parquet_uri
+        logger.info("Wrote S3 artifact: %s", uri)
+        return uri
+    except Exception as e:
+        logger.warning("S3 write failed for %s: %s", uri, e)
+        return None
+
+def _write_both(
+    df: Optional[pd.DataFrame],
+    local_path: Optional[Path],
+    s3_uri: Optional[str],
+    no_local_output: bool,
+    *,
+    storage_options: dict | None = None,
+) -> Tuple[Optional[Path], Optional[str]]:
+    """Write df to S3 (if configured) and/or local depending on no_local_output."""
+    s3_written = _write_df_s3(df, s3_uri, storage_options=storage_options) if s3_uri else None
+    local_written = None if no_local_output else (_write_df_local(df, local_path) if local_path else None)
+    return local_written, s3_written
+
+def _mirror_file_to_s3(local_path: Optional[Path], s3_uri: Optional[str], *, storage_options: dict | None = None) -> Optional[str]:
+    if not local_path or not local_path.exists() or not s3_uri:
+        return None
+    try:
+        import fsspec
+        storage_options = storage_options or {}
+        s3_uri = _normalize_s3_uri(s3_uri)
+        with open(local_path, "rb") as src, fsspec.open(s3_uri, "wb", **storage_options) as dst:
+            dst.write(src.read())
+        logger.info("Mirrored %s -> %s", local_path, s3_uri)
+        return s3_uri
+    except Exception as e:
+        logger.warning("Mirror to S3 failed (%s -> %s): %s", local_path, s3_uri, e)
+        return None
+
+def _s3_base_from_state(state: PipelineState) -> Tuple[Optional[str], bool, dict]:
+    """
+    Pull S3 base and no_local flag from state/cfg/env.
+    Returns (s3_base, no_local_output, storage_options)
+    """
+    cfg = state.get("cfg") or {}
+    s3_cfg = _cfg_get_s3(cfg)
+
+    # Precedence: state override -> env -> cfg (use `or`, not bitwise `|`)
+    raw_base = (
+        state.get("s3_base_uri")
+        or os.getenv("S3_BASE_URI")
+        or s3_cfg.get("s3_base")
+        or ""
+    )
+
+    s3_base = _normalize_s3_uri(raw_base).rstrip("/") if raw_base else None
+
+    no_local = bool(
+        state.get("no_local_output")
+        or os.getenv("NO_LOCAL_OUTPUT") in ("1", "true", "True")
+        or s3_cfg.get("no_local_output") in (True, "1", "true", "True")
+    )
+
+    storage_options = _s3_storage_options_from_cfg(cfg)
+    return (s3_base, no_local, storage_options)
+
+# -----------------------------
+# Generic helpers (IO / utils)
 # -----------------------------
 
 def _ensure_df(x) -> pd.DataFrame:
@@ -43,20 +229,25 @@ def _parquet_rowcount(p: Path | str) -> int:
         except Exception:
             return 0
 
-
-def _read_df_any(p: Path | str | None) -> pd.DataFrame | None:
+def _read_df_any(p: Path | str | None, *, storage_options: dict | None = None) -> pd.DataFrame | None:
     if not p:
         return None
-    p = Path(p)
-    if not p.exists():
+    p_str = str(p)
+    try:
+        if _is_s3_uri(p_str):
+            p_str = _normalize_s3_uri(p_str)
+            if p_str.lower().endswith(".parquet"):
+                return pd.read_parquet(p_str, storage_options=storage_options or {})
+            return pd.read_csv(p_str, storage_options=storage_options or {})
+        # local
+        if p_str.lower().endswith(".parquet"):
+            return pd.read_parquet(p_str)
+        return pd.read_csv(p_str)
+    except Exception as e:
+        logger.warning("Failed to read %s: %s", p_str, e)
         return None
-    if p.suffix.lower() == ".parquet":
-        return pd.read_parquet(p)
-    return pd.read_csv(p)
-
 
 def _get_run_dir(state) -> Path:
-    # Safe fallback: logs/run_fallback if run_dir wasn't passed
     try:
         rd = state.get("run_dir")
         if rd:
@@ -68,27 +259,10 @@ def _get_run_dir(state) -> Path:
         pass
     return Path("./logs/run_fallback")
 
-def _safe_write(df: pd.DataFrame | None, path: Path) -> Path | None:
-    try:
-        if df is None or df.empty:
-            return None
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if path.suffix.lower() == ".parquet":
-            df.to_parquet(path, index=False)
-        elif path.suffix.lower() == ".csv":
-            # No truncation with proper quoting
-            df.to_csv(path, index=False, quoting=csv.QUOTE_ALL)
-        else:
-            # default to parquet if odd suffix
-            path = path.with_suffix(".parquet")
-            df.to_parquet(path, index=False)
-        return path
-    except Exception as e:
-        logger.error(f"Failed to write {path}: {e}")
+def _mirror(src: Path | None, dest_folder: Path, *, skip: bool = False) -> Path | None:
+    """Mirror file into a 'latest' folder (top-level). Can skip when no_local_output."""
+    if skip:
         return None
-
-
-def _mirror(src: Path | None, dest_folder: Path) -> Path | None:
     if not src or not src.exists():
         return None
     dest_folder.mkdir(parents=True, exist_ok=True)
@@ -100,13 +274,11 @@ def _mirror(src: Path | None, dest_folder: Path) -> Path | None:
         logger.error(f"Failed to mirror {src} -> {dest}: {e}")
         return None
 
-
 def _count(df: pd.DataFrame | None) -> int:
     try:
         return 0 if df is None else len(df)
     except Exception:
         return 0
-
 
 # --- signature-safe call helpers ---
 
@@ -137,87 +309,6 @@ def _call_extract_compat(func, state_args: dict, **kwargs):
 
     return func(**call_kwargs)
 
-
-def _call_generate_report_flex(
-    func,
-    *,
-    title: str,
-    cluster_summary_df: pd.DataFrame | None,
-    performance_df: pd.DataFrame | None,
-    ads_df: pd.DataFrame | None,
-    cluster_df: pd.DataFrame | None,
-    plots_dir: str,
-    output_dir: str,
-    download_csv_relative: str,
-    skip_pdf: bool,
-):
-    """
-    Try several plausible signatures for generate_report, returning (html_path, pdf_path|None).
-    """
-    import inspect
-
-    sig = inspect.signature(func)
-    param_names = list(sig.parameters.keys())
-
-    # Normalize paths
-    plots_dir_path = Path(plots_dir) if isinstance(plots_dir, str) else plots_dir
-    output_dir_path = Path(output_dir) if isinstance(output_dir, str) else output_dir
-
-    # Build kwargs by available names
-    kwargs = {}
-    name_map = {
-        "reports_dir": output_dir_path,
-        "output_dir": output_dir_path,
-        "plots_dir": plots_dir_path,
-        "title": title,
-        "report_title": title,
-        "week_id": title,
-        "report_data": cluster_summary_df,
-        "cluster_summary_df": cluster_summary_df,
-        "performance_df": performance_df,
-        "ads_df": ads_df,
-        "cluster_data": cluster_df,
-        "download_csv_relative": download_csv_relative,
-        "csv_download_relpath": download_csv_relative,
-        "csv_relpath": download_csv_relative,
-        "download_csv_path": download_csv_relative,
-        "skip_pdf": skip_pdf,
-        "vector_store": None,
-    }
-    for k in param_names:
-        if k in name_map and name_map[k] is not None:
-            kwargs[k] = name_map[k]
-
-    # Try kwargs call
-    try:
-        ret = func(**kwargs)
-        if isinstance(ret, tuple) and len(ret) >= 1:
-            return str(ret[0]) if ret[0] else None, (str(ret[1]) if len(ret) > 1 and ret[1] else None)
-        if isinstance(ret, dict):
-            html = ret.get("html") or ret.get("report_html_path") or ret.get("path")
-            pdf  = ret.get("pdf") or ret.get("report_pdf_path")
-            return (str(html) if html else None), (str(pdf) if pdf else None)
-        if isinstance(ret, str):
-            return ret, None
-    except Exception:
-        pass
-
-    # Fallback: scan for generated file
-    report_files = list(output_dir_path.glob("*.html"))
-    if report_files:
-        latest_report = max(report_files, key=lambda p: p.stat().st_mtime)
-        pdf_path = latest_report.with_suffix(".pdf")
-        return str(latest_report), (str(pdf_path) if pdf_path.exists() else None)
-
-    # Last-ditch: build expected name
-    expected_html = output_dir_path / f"weekly_report_{datetime.now().strftime('%Y%m%d')}.html"
-    if expected_html.exists():
-        pdf_path = expected_html.with_suffix(".pdf")
-        return str(expected_html), (str(pdf_path) if pdf_path.exists() else None)
-
-    raise TypeError(f"Unable to call generate_report with signature {param_names} and no report files found")
-
-
 # -----------------------------
 # Nodes
 # -----------------------------
@@ -225,6 +316,7 @@ def _call_generate_report_flex(
 def setup_node(state: PipelineState) -> Dict[str, Any]:
     """
     Create folders, attach config, timestamp, and Snowflake connectivity flags.
+    Also initialize S3 credentials/env so downstream fsspec writes succeed.
     """
     args = state.get("args", {})
     run_dir = Path(state.get("run_dir", Path(state["logs_dir"]) / "run_unknown"))
@@ -235,8 +327,27 @@ def setup_node(state: PipelineState) -> Dict[str, Any]:
     (run_dir / "plots").mkdir(parents=True, exist_ok=True)
 
     cfg = get_pipeline_config()
+    # Promote S3 base from cfg/env into state if not already set
+    s3_cfg = (cfg or {}).get("s3", {})
+    env_s3 = os.getenv("S3_BASE_URI")
+    if not state.get("s3_base_uri"):
+        state["s3_base_uri"] = (env_s3 or s3_cfg.get("s3_base") or "").rstrip("/")
+
+    # Optional: mirror no_local_output from cfg/env
+    if "no_local_output" not in state:
+        nlo_cfg = s3_cfg.get("no_local_output")
+        nlo_env = os.getenv("NO_LOCAL_OUTPUT")
+        state["no_local_output"] = bool(nlo_cfg in (True, "1", "true", "True") or nlo_env in ("1", "true", "True"))
+
+    # Temporary debug (remove after verified)
+    logger.info("Debug S3 -> cfg.s3_base=%s env.S3_BASE_URI=%s state.s3_base_uri=%s",
+                s3_cfg.get("s3_base"), env_s3, state.get("s3_base_uri"))
+
     state["cfg"] = cfg
     state["week_id"] = datetime.now().strftime("%G-W%V")
+
+    # Bootstrap S3 environment early
+    _bootstrap_s3_env(cfg)
 
     if not args.get("skip_extraction", False):
         try:
@@ -247,6 +358,18 @@ def setup_node(state: PipelineState) -> Dict[str, Any]:
         except Exception as e:
             state["sf_ok"] = False
             state.setdefault("errors", []).append(f"Snowflake connection failed: {e}")
+
+    # Log storage mode
+    s3_base, no_local, storage_options = _s3_base_from_state(state)
+    region = (storage_options.get("client_kwargs") or {}).get("region_name")
+    if s3_base:
+        cred_mode = "env/role" if ("key" not in storage_options and "secret" not in storage_options) else "static keys"
+        logger.info(
+            "Storage: writing to %s (mirror local: %s) [region=%s, creds=%s]",
+            s3_base, not no_local, region, cred_mode
+        )
+    else:
+        logger.info("Storage: no S3 base configured; using local filesystem.")
 
     logger.info("Setup complete. week_id=%s", state["week_id"])
     return state
@@ -290,13 +413,15 @@ def extract_node(state: PipelineState) -> Dict[str, Any]:
 
         elif isinstance(res, pd.DataFrame):
             state["n_queries_total"] = int(_count(res))
-            raw_path = _safe_write(res, out_dir / "raw_joined.parquet")
+            raw_path = _write_df_local(res, out_dir / "raw_joined.parquet")
 
         else:
             raise TypeError(f"Unexpected extract_from_snowflake return type: {type(res)}")
 
         if raw_path and raw_path.exists():
-            _mirror(raw_path, Path(state["output_dir"]))
+            # Only mirror into top-level 'output' if local output is enabled
+            _, no_local, _ = _s3_base_from_state(state)
+            _mirror(raw_path, Path(state["output_dir"]), skip=no_local)
             state["raw_path"] = str(raw_path)
         else:
             raise FileNotFoundError("Extractor did not return a valid path or DataFrame")
@@ -310,35 +435,39 @@ def extract_node(state: PipelineState) -> Dict[str, Any]:
 
 def embed_node(state: PipelineState) -> Dict[str, Any]:
     """
-    Hard stop: if output/query_embeddings.parquet exists, reuse it and DO NOT regenerate.
-    Only generate if it does not exist (or when --force-rebuild-embeddings is set).
+    If local output exists and --force-rebuild-embeddings is NOT set, reuse local embeddings.
+    Otherwise, generate (writes to S3 when configured).
     """
     from types import SimpleNamespace
 
     args = state.get("args", {}) or {}
     force = bool(args.get("force_rebuild_embeddings", False))
 
-    # Canonical embeddings location (shared across runs)
+    # Canonical local embeddings location (shared across runs)
     out_dir = Path(state.get("output_dir") or "output")
     out_dir.mkdir(parents=True, exist_ok=True)
-    emb_path = out_dir / "query_embeddings.parquet"
+    local_emb_path = out_dir / "query_embeddings.parquet"
+
+    s3_base, _, _ = _s3_base_from_state(state)
+    dest_uri_base = s3_base  # generate_embeddings knows how to write under .../output/
 
     try:
-        if emb_path.exists() and not force:
-            logger.info("Reusing existing embeddings at %s (no regeneration).", emb_path)
-            state["embedding_path"] = str(emb_path)
+        # Allow reuse only if local file exists and no force
+        if local_emb_path.exists() and not force:
+            logger.info("Reusing existing local embeddings at %s.", local_emb_path)
+            state["embedding_path"] = str(local_emb_path)
             return state
 
         if force:
             logger.info("--force-rebuild-embeddings provided: regenerating embeddings.")
         else:
-            logger.info("Embeddings not found at %s: generating.", emb_path)
+            logger.info("Embeddings not found locally: generating.")
 
-        # Generate embeddings only when needed
+        # Generate embeddings (writes to S3 when dest_uri_base is set)
         conn = get_snowflake_connection()
         try:
             ns = SimpleNamespace(**args)
-            new_path = generate_embeddings(out_dir, conn, args=ns)
+            new_path = generate_embeddings(out_dir, conn, args=ns, dest_uri_base=dest_uri_base)
         finally:
             try:
                 if hasattr(conn, "close"):
@@ -348,19 +477,21 @@ def embed_node(state: PipelineState) -> Dict[str, Any]:
 
         if not new_path:
             raise RuntimeError("Embeddings generation returned no path.")
-        new_path = Path(new_path)
-        if not new_path.exists():
-            raise FileNotFoundError(f"Embeddings file not written: {new_path}")
 
-        # Ensure canonical name is output/query_embeddings.parquet
-        if new_path.resolve() != emb_path.resolve():
-            try:
-                shutil.copy2(new_path, emb_path)
-            except Exception:
-                emb_path = new_path  # fall back to the generated path
+        new_path_str = str(new_path)
+        # Decide which path to keep in state
+        if _is_s3_uri(new_path_str):
+            state["embedding_path"] = _normalize_s3_uri(new_path_str)
+        else:
+            # ensure canonical name if it was written locally under another name
+            if Path(new_path_str).resolve() != local_emb_path.resolve():
+                try:
+                    shutil.copy2(new_path_str, local_emb_path)
+                except Exception:
+                    local_emb_path = Path(new_path_str)
+            state["embedding_path"] = str(local_emb_path)
 
-        state["embedding_path"] = str(emb_path)
-        logger.info("Embeddings ready at %s", emb_path)
+        logger.info("Embeddings ready at %s", state["embedding_path"])
     except Exception as e:
         state.setdefault("errors", []).append(f"Embedding failed: {e}")
         logger.exception("Embedding failed")
@@ -369,95 +500,91 @@ def embed_node(state: PipelineState) -> Dict[str, Any]:
 
 def cluster_node(state: PipelineState) -> Dict[str, Any]:
     """
-    Run clustering on embeddings.
+    Run clustering on embeddings (supports local or S3 embeddings path).
+    Writes cluster assignments to S3 if configured, and optionally local.
     """
     args = state.get("args", {})
     run_dir = _get_run_dir(state)
     out_dir = run_dir / "output"
-    
+
     logger.info(f"Starting cluster_node with state keys: {list(state.keys())}")
 
     try:
-        emb_path = Path(state.get("embedding_path")) if state.get("embedding_path") else None
-        if not (emb_path and emb_path.exists()):
+        emb_path = state.get("embedding_path")
+        if not emb_path:
             raise FileNotFoundError("embedding_path missing for clustering stage")
 
+        s3_base, no_local, storage_options = _s3_base_from_state(state)
+
         clusters_df, optimal_k = run_clustering_pipeline(
-            embeddings_path=emb_path,
+            embeddings_path=emb_path,  # accepts s3:// or local path
             force_k=args.get("force_clusters"),
             seed=int(args.get("seed", 42)),
             save_plots_dir=str(run_dir / "plots") if not args.get("skip_diagnostics", False) else None,
+            dest_uri_base=s3_base,
         )
-        
-        logger.info(f"Clustering complete. optimal_k={optimal_k}, clusters_df shape={clusters_df.shape if clusters_df is not None else None}")
-        
-        # Handle case where optimal_k is None
-        if optimal_k is None:
-            # Try to estimate k from the data or set a default value
-            if clusters_df is not None and "cluster_id" in clusters_df.columns:
-                unique_clusters = clusters_df["cluster_id"].unique()
-                if len(unique_clusters) > 0:
-                    optimal_k = len(unique_clusters)
-                    logger.info(f"Set optimal_k to cluster count: {optimal_k}")
-                else:
-                    optimal_k = 10  # Default value
-                    logger.info("Set default optimal_k=10")
-            else:
-                optimal_k = 10  # Default value
-                logger.info("Set default optimal_k=10")
 
-        # Explicitly check for None vs. zero for n_clusters
+        logger.info(
+            "Clustering complete. optimal_k=%s, clusters_df shape=%s",
+            optimal_k, clusters_df.shape if clusters_df is not None else None
+        )
+
+        # If diagnostics didn't return k, infer from labels or default
+        if optimal_k is None:
+            if clusters_df is not None and "cluster_id" in clusters_df.columns and len(clusters_df["cluster_id"].unique()) > 0:
+                optimal_k = int(clusters_df["cluster_id"].nunique())
+            else:
+                optimal_k = 10
+
+        # KPI counts
         if clusters_df is not None and "cluster_id" in clusters_df.columns:
-            unique_clusters = clusters_df["cluster_id"].unique()
-            n_clusters = len(unique_clusters)
+            n_clusters = int(clusters_df["cluster_id"].nunique())
             state["n_clusters"] = n_clusters if n_clusters > 0 else 0
-            logger.info(f"Set n_clusters={n_clusters} from {len(unique_clusters)} unique clusters")
         else:
             state["n_clusters"] = 0
-            logger.warning("No clusters found in DataFrame")
 
-        state["optimal_k"] = int(optimal_k) if optimal_k is not None else 10
-        logger.info(f"Final optimal_k value: {state['optimal_k']}")
+        state["optimal_k"] = int(optimal_k)
 
-        # Log sample of clusters DataFrame
-        if clusters_df is not None and len(clusters_df) > 0:
-            logger.info(f"Clusters DataFrame columns: {list(clusters_df.columns)}")
-            
-            # Check for query columns
-            query_cols = [c for c in clusters_df.columns if 'query' in c.lower()]
-            logger.info(f"Query columns found: {query_cols}")
-            
-            if query_cols and len(clusters_df) > 0:
-                col = query_cols[0]
-                logger.info(f"Sample from {col}: {clusters_df[col].dropna().head(3).tolist()}")
-        
-        cluster_path = _safe_write(clusters_df, out_dir / "clusters.parquet")
-        _mirror(cluster_path, Path(state["output_dir"]))
-        state["cluster_path"] = str(cluster_path) if cluster_path else None
+        # Save cluster assignments
+        local_assign_path = out_dir / "clusters.parquet"
+        s3_assign_uri = f"{s3_base}/output/clusters.parquet" if s3_base else None
+        local_written, s3_written = _write_both(clusters_df, local_assign_path, s3_assign_uri, no_local, storage_options=storage_options)
 
-        logger.info(f"Clustering saved. state keys now: {list(state.keys())}")
+        # Mirror "latest" into top-level output/ only if local is enabled
+        _, no_local2, _ = _s3_base_from_state(state)
+        _mirror(local_written, Path(state["output_dir"]), skip=no_local2)
+
+        # Choose the path stored in state
+        if s3_written:
+            state["cluster_path"] = _normalize_s3_uri(s3_written)
+        else:
+            state["cluster_path"] = str(local_written) if local_written else None
+
+        logger.info("Clustering saved. state keys now: %s", list(state.keys()))
     except Exception as e:
         state.setdefault("errors", []).append(f"Clustering failed: {e}")
         logger.exception("Clustering failed")
-    
+
     return state
 
 
 def performance_node(state: PipelineState) -> Dict[str, Any]:
     """
     Compute performance vs. baselines + flags with stat-sig & low-volume rules.
+    Persist to S3 if configured and (optionally) local.
     """
     args = state.get("args", {})
     run_dir = _get_run_dir(state)
     out_dir = run_dir / "output"
+    s3_base, no_local, storage_options = _s3_base_from_state(state)
 
     try:
-        raw_path = Path(state.get("raw_path")) if state.get("raw_path") else None
-        cluster_path = Path(state.get("cluster_path")) if state.get("cluster_path") else None
+        raw_path = state.get("raw_path")
+        cluster_path = state.get("cluster_path")
 
-        if not (raw_path and raw_path.exists()):
+        if not raw_path:
             raise FileNotFoundError("performance_node: raw_path missing; extraction failed upstream")
-        if not (cluster_path and cluster_path.exists()):
+        if not cluster_path:
             logger.warning("performance_node: cluster_path missing; skipping performance")
             return state
 
@@ -478,15 +605,27 @@ def performance_node(state: PipelineState) -> Dict[str, Any]:
         state["n_queries_filtered_low_volume"] = int(flags_df["low_volume"].sum()) if "low_volume" in flags_df.columns else None
         state["n_clusters_above_threshold"] = int((summary_df["is_above_avg"] == True).sum()) if "is_above_avg" in summary_df.columns else None
 
-        perf_path = _safe_write(perf_df, out_dir / "performance.parquet")
-        flags_path = _safe_write(flags_df, out_dir / "performance_flags.csv")
-        summary_path = _safe_write(summary_df, out_dir / "cluster_performance_summary.parquet")
+        # Targets
+        local_perf_path    = out_dir / "performance.parquet"
+        local_flags_path   = out_dir / "performance_flags.csv"
+        local_summary_path = out_dir / "cluster_performance_summary.parquet"
 
-        _mirror(perf_path, Path(state["output_dir"]))
-        _mirror(flags_path, Path(state["output_dir"]))
-        _mirror(summary_path, Path(state["output_dir"]))
+        s3_perf_uri    = f"{s3_base}/output/performance.parquet" if s3_base else None
+        s3_flags_uri   = f"{s3_base}/output/performance_flags.csv" if s3_base else None
+        s3_summary_uri = f"{s3_base}/output/cluster_performance_summary.parquet" if s3_base else None
 
-        state["perf_summary_path"] = str(summary_path) if summary_path else None
+        # Write
+        lp, sp = _write_both(perf_df, local_perf_path, s3_perf_uri, no_local, storage_options=storage_options)
+        lf, sf = _write_both(flags_df, local_flags_path, s3_flags_uri, no_local, storage_options=storage_options)
+        ls, ss = _write_both(summary_df, local_summary_path, s3_summary_uri, no_local, storage_options=storage_options)
+
+        # Mirror to top-level (local only)
+        _, no_local2, _ = _s3_base_from_state(state)
+        _mirror(lp, Path(state["output_dir"]), skip=no_local2)
+        _mirror(lf, Path(state["output_dir"]), skip=no_local2)
+        _mirror(ls, Path(state["output_dir"]), skip=no_local2)
+
+        state["perf_summary_path"] = ss or (str(ls) if ls else None)
 
         logger.info(
             "Performance done. perf_rows=%s, clusters_above=%s",
@@ -501,24 +640,25 @@ def performance_node(state: PipelineState) -> Dict[str, Any]:
 def ad_generation_node(state: PipelineState) -> Dict[str, Any]:
     """
     Generate ads for top clusters using CTR/ROAS tiers and filters.
-    Robust to missing/renamed performance columns.
+    Persist to S3 (and optionally local).
     """
     args = state.get("args", {})
     run_dir = _get_run_dir(state)
     out_dir = run_dir / "output"
+    s3_base, no_local, storage_options = _s3_base_from_state(state)
 
     try:
-        cluster_summary_path = Path(state.get("perf_summary_path")) if state.get("perf_summary_path") else None
-        clusters_path = Path(state.get("cluster_path")) if state.get("cluster_path") else None
+        cluster_summary_path = state.get("perf_summary_path")
+        clusters_path = state.get("cluster_path")
 
-        if not (cluster_summary_path and cluster_summary_path.exists()):
+        if not cluster_summary_path:
             raise FileNotFoundError("perf_summary_path missing for ad generation")
-        if not (clusters_path and clusters_path.exists()):
+        if not clusters_path:
             raise FileNotFoundError("cluster_path missing for ad generation")
 
-        # --- Load inputs ---
-        clusters_df = _read_df_any(clusters_path)
-        summary_df  = _read_df_any(cluster_summary_path)
+        # --- Load inputs (S3/local aware) ---
+        clusters_df = _read_df_any(clusters_path, storage_options=storage_options)
+        summary_df  = _read_df_any(cluster_summary_path, storage_options=storage_options)
 
         logger.info("AdGen: clusters_df columns: %s", list(clusters_df.columns) if clusters_df is not None else None)
         logger.info("AdGen: summary_df columns: %s", list(summary_df.columns) if summary_df is not None else None)
@@ -590,14 +730,14 @@ def ad_generation_node(state: PipelineState) -> Dict[str, Any]:
                 )
                 ads_df.drop(columns=headline_cols, inplace=True, errors="ignore")
 
-            # Standardize description column: keep only 'descriptions_full'
-            # 1) If 'descriptions_full' missing but 'description_full' exists, rename it
+            # Standardize description column -> keep only 'descriptions_full'
             if "descriptions_full" not in ads_df.columns and "description_full" in ads_df.columns:
                 ads_df.rename(columns={"description_full": "descriptions_full"}, inplace=True)
-            # 2) If neither full column exists but 'description' does, preserve it as 'descriptions_full'
             if "descriptions_full" not in ads_df.columns and "description" in ads_df.columns:
                 ads_df["descriptions_full"] = ads_df["description"]
-            # 3) Drop the short 'description' column
+            # Drop any short 'descriptions' column if present
+            if "descriptions" in ads_df.columns:
+                ads_df.drop(columns=["descriptions"], inplace=True, errors="ignore")
             if "description" in ads_df.columns:
                 ads_df.drop(columns=["description"], inplace=True, errors="ignore")
 
@@ -620,13 +760,11 @@ def ad_generation_node(state: PipelineState) -> Dict[str, Any]:
                 perf_cols = [c for c in [cluster_col, brand_col, source_col, ctr_col, roas_col, ctr_sig_col, roas_above_col] if c]
                 perf_ads = summary_df.loc[:, perf_cols].drop_duplicates()
 
-                # Filter to Ads source if present
                 if source_col and source_col in perf_ads.columns:
                     with pd.option_context("mode.chained_assignment", None):
                         perf_ads[source_col] = perf_ads[source_col].astype(str).str.lower()
                     perf_ads = perf_ads.loc[perf_ads[source_col] == "ads"]
 
-                # Rename to canonical names
                 rename_map = {}
                 if cluster_col:     rename_map[cluster_col] = "cluster_id"
                 if brand_col:       rename_map[brand_col] = "brand_code"
@@ -636,7 +774,6 @@ def ad_generation_node(state: PipelineState) -> Dict[str, Any]:
                 if roas_above_col:  rename_map[roas_above_col] = "roas_above"
                 perf_ads = perf_ads.rename(columns=rename_map)
 
-                # Normalize keys for merge
                 if "brand_code" in ads_df.columns:
                     ads_df["brand_code"] = ads_df["brand_code"].astype(str).str.lower()
                 if "brand_code" in perf_ads.columns:
@@ -644,23 +781,13 @@ def ad_generation_node(state: PipelineState) -> Dict[str, Any]:
 
                 join_keys = [k for k in ["cluster_id", "brand_code"] if k in ads_df.columns and k in perf_ads.columns]
                 if join_keys:
-                    ads_df = ads_df.merge(
-                        perf_ads,
-                        on=join_keys,
-                        how="left",
-                        suffixes=("", "_perf")  # "" for original and "_perf" for duplicates
-                    )
-
-                    # Drop accidental *_x / *_y columns if any
+                    ads_df = ads_df.merge(perf_ads, on=join_keys, how="left", suffixes=("", "_perf"))
                     to_drop = [c for c in ads_df.columns if c.endswith("_x") or c.endswith("_y")]
                     if to_drop:
                         ads_df.drop(columns=to_drop, inplace=True, errors="ignore")
-
-                    # Optional normalization (to be dropped later anyway)
                     for c in ("ctr", "roas"):
                         if c in ads_df.columns:
                             ads_df[c] = pd.to_numeric(ads_df[c], errors="coerce")
-
                     if "ctr_sig" in ads_df.columns and "ctr_flag" not in ads_df.columns:
                         ads_df["ctr_flag"] = np.where(ads_df["ctr_sig"] == True, "above_avg",
                                               np.where(ads_df["ctr_sig"] == False, "not_sig", "unknown"))
@@ -670,159 +797,65 @@ def ad_generation_node(state: PipelineState) -> Dict[str, Any]:
                 else:
                     logger.warning("AdGen: cannot merge perf — join keys not found in both dataframes.")
 
-            # --- Final column cleanup before saving (applies to BOTH Parquet and CSV) ---
-            cols_to_drop = ["path1", "path2", "final_url", "ctr", "roas", "ctr_flag", "roas_flag"]
-            ads_df = ads_df.drop(columns=[c for c in cols_to_drop if c in ads_df.columns], errors="ignore")
+        # --- Save outputs ---
+        ads_parquet_local = out_dir / "llm_ad_recommendations.parquet"
+        ads_csv_local     = out_dir / "llm_ad_recommendations.csv"
+        rej_csv_local     = out_dir / "llm_ad_rejections.csv"
 
-        # --- Save outputs (parquet + csv) ---
-        ads_parquet_path = None
-        ads_csv_path = None
+        ads_parquet_s3 = f"{s3_base}/output/llm_ad_recommendations.parquet" if s3_base else None
+        ads_csv_s3     = f"{s3_base}/output/llm_ad_recommendations.csv" if s3_base else None
+        rej_csv_s3     = f"{s3_base}/output/llm_ad_rejections.csv" if s3_base else None
 
-        if ads_df is not None and not ads_df.empty:
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        lpq, spq = _write_both(ads_df, ads_parquet_local, ads_parquet_s3, no_local, storage_options=storage_options)
+        lcsv, scsv = _write_both(ads_df, ads_csv_local, ads_csv_s3, no_local, storage_options=storage_options)
+        _, srej = _write_both(rejected_df, rej_csv_local, rej_csv_s3, no_local, storage_options=storage_options)
 
-            # Parquet (already standardized/stripped)
-            ads_parquet_path = _safe_write(ads_df, out_dir / "llm_ad_recommendations.parquet")
+        # Mirror into top-level output (local only)
+        _, no_local2, _ = _s3_base_from_state(state)
+        _mirror(lpq, Path(state["output_dir"]), skip=no_local2)
+        _mirror(lcsv, Path(state["output_dir"]), skip=no_local2)
 
-            # CSV (already standardized/stripped)
-            ads_csv_path = out_dir / "llm_ad_recommendations.csv"
-            ads_df.to_csv(ads_csv_path, index=False, quoting=csv.QUOTE_ALL)
-
-            # Timestamped CSV copy (optional)
-            ts_csv_path = out_dir / f"llm_ad_recommendations_{timestamp}.csv"
-            ads_df.to_csv(ts_csv_path, index=False, quoting=csv.QUOTE_ALL)
-
-            _mirror(ads_parquet_path, Path(state["output_dir"]))
-            _mirror(ads_csv_path, Path(state["output_dir"]))
-
-        # Rejections file
-        rej_path = _safe_write(rejected_df, out_dir / "llm_ad_rejections.csv")
-        _mirror(rej_path, Path(state["output_dir"]))
-
-        state["ads_path"] = str(ads_parquet_path) if ads_parquet_path else None
-        state["ads_csv_path"] = str(ads_csv_path) if ads_csv_path else None
+        # Paths back to state (prefer S3)
+        state["ads_path"] = spq or (str(lpq) if lpq else None)
+        state["ads_csv_path"] = scsv or (str(lcsv) if lcsv else None)
 
         logger.info("Ad gen done. generated=%s, rejected=%s", state["n_ads_generated"], state["n_ads_rejected"])
         if state.get("ads_csv_path"):
-            logger.info("Ad recommendations saved as CSV: %s", state["ads_csv_path"])
+            logger.info("Ad recommendations saved: %s", state["ads_csv_path"])
     except Exception as e:
         state.setdefault("errors", []).append(f"Ad generation failed: {e}")
         logger.exception("Ad generation failed")
     return state
 
 
-def create_sample_cluster_summary(clusters_path, perf_summary_path, ads_path):
-    """Create a DataFrame summarizing clusters with performance metrics and sample queries"""
-    clusters_df = _read_df_any(clusters_path)
-    perf_df = _read_df_any(perf_summary_path)
-    ads_df = _read_df_any(ads_path)
-    
-    logger.info(f"Sample cluster summary - loaded DFs: clusters={clusters_df is not None}, perf={perf_df is not None}")
-
-    if clusters_df is None or perf_df is None or perf_df.empty:
-        return pd.DataFrame()
-
-    # Choose a query column and build samples per cluster (FIXED: always populate when a column is found)
-    candidate_cols = ["normalized_query", "query", "search_query", "search_term", "keyword", "query_text", "q"]
-    query_col = next((c for c in candidate_cols if c in (clusters_df.columns if clusters_df is not None else [])), None)
-    if query_col is None:
-        query_col = next((c for c in (clusters_df.columns if clusters_df is not None else []) if 'query' in c.lower()), None)
-
-    if clusters_df is not None:
-        # Log the columns and sample data
-        logger.info(f"Clusters DataFrame columns: {list(clusters_df.columns)}")
-        if len(clusters_df) > 0:
-            logger.info(f"Sample row from clusters: {clusters_df.iloc[0].to_dict()}")
-        
-        # Look specifically for query-related columns with detailed logging
-        query_cols = [c for c in clusters_df.columns if 'query' in c.lower()]
-        logger.info(f"Potential query columns: {query_cols}")
-        
-        if query_cols:
-            # Check if the first column has actual data
-            first_col = query_cols[0]
-            sample = clusters_df[first_col].dropna().head(5).tolist()
-            logger.info(f"Sample values from {first_col}: {sample}")
-
-    sample_queries: dict[int, str] = {}
-    # In create_sample_cluster_summary function
-    if clusters_df is not None and query_col:
-        logger.info(f"Building sample queries using column '{query_col}'")
-        for cluster_id, group in clusters_df.groupby('cluster_id'):
-            samples = group[query_col].dropna().astype(str).head(3).tolist()
-            sample_text = ", ".join(samples) if samples else ""
-            sample_queries[cluster_id] = sample_text
-            if samples:
-                logger.debug(f"Cluster {cluster_id}: {len(samples)} sample queries found")
-            else:
-                logger.warning(f"Cluster {cluster_id}: No sample queries found")
-
-    # Enhanced column detection - look for any column with 'query' in the name
-    if query_col is None:
-        query_col = next((c for c in clusters_df.columns if 'query' in c.lower()), None)
-
-    # Add logging to debug the selection
-    if query_col:
-        logger.info(f"Using column '{query_col}' for sample queries")
-    else:
-        logger.warning(f"No query column found. Available columns: {list(clusters_df.columns)}")
-
-    # Build summary rows
-    rows = []
-    for cluster_id, group in perf_df.groupby('cluster_id'):
-        ctr = group['ctr'].mean() * 100 if 'ctr' in group.columns else None  # percentage
-        roas = group['roas'].mean() if 'roas' in group.columns else None
-        brand = group['brand_code'].iloc[0] if 'brand_code' in group.columns and len(group) else None
-        ad_count = 0
-        if ads_df is not None and 'cluster_id' in ads_df.columns:
-            ad_count = int((ads_df['cluster_id'] == cluster_id).sum())
-        sample_query = sample_queries.get(cluster_id, "")
-
-        rows.append({
-            'cluster_id': cluster_id,
-            'brand': brand,
-            'ctr': ctr,
-            'roas': roas,
-            'ad_count': f"{ad_count} ads",
-            'sample_query': sample_query
-        })
-
-    df = pd.DataFrame(rows)
-    if not df.empty and 'ctr' in df.columns:
-        df = df.sort_values(by='ctr', ascending=False).reset_index(drop=True)
-    return df
-
-
 def reporting_node(state: PipelineState) -> Dict[str, Any]:
     """
-    Build weekly HTML report; optionally add diagnostics images.
-    Feeds:
-      - cluster_data: dict[int, {...}] from create_cluster_summary_data(...) so sample queries appear
-      - report_data.metrics: carries optimal_k, clustering_applied, AVG metrics, links, etc.
+    Build weekly HTML report and mirror to S3 if configured.
     """
     args = state.get("args", {})
     run_dir = _get_run_dir(state)
     reports_dir = Path(state["reports_dir"])
+    s3_base, no_local, storage_options = _s3_base_from_state(state)
 
     try:
-        clusters_path = Path(state.get("cluster_path")) if state.get("cluster_path") else None
-        perf_summary_path = Path(state.get("perf_summary_path")) if state.get("perf_summary_path") else None
-        ads_path = Path(state.get("ads_path")) if state.get("ads_path") else None
+        clusters_path = state.get("cluster_path")
+        perf_summary_path = state.get("perf_summary_path")
+        ads_path = state.get("ads_path")
 
-        # Prefer enriched perf if present
+        # Prefer enriched perf if present locally in run_dir
         enriched_perf_path = Path(run_dir) / "output" / "cluster_performance_enriched.parquet"
         if enriched_perf_path.exists():
-            perf_summary_path = enriched_perf_path
+            perf_summary_path = str(enriched_perf_path)
             logger.info(f"Using enriched performance data: {enriched_perf_path}")
 
-        if not (perf_summary_path and perf_summary_path.exists()):
+        if not perf_summary_path:
             logger.warning("reporting_node: perf_summary_path missing; skipping report")
             return state
 
-        # Load DFs
-        perf_df = _ensure_df(_read_df_any(perf_summary_path))
-        ads_df  = _ensure_df(_read_df_any(ads_path))
-        clu_df  = _ensure_df(_read_df_any(clusters_path))
+        # Load DFs (S3-aware)
+        perf_df = _ensure_df(_read_df_any(perf_summary_path, storage_options=storage_options))
+        ads_df  = _ensure_df(_read_df_any(ads_path, storage_options=storage_options))
+        clu_df  = _ensure_df(_read_df_any(clusters_path, storage_options=storage_options))
 
         # === Build cluster_data dict so "Top Performing Clusters" gets sample queries ===
         cluster_data_dict = create_cluster_summary_data(clu_df, perf_df)
@@ -854,7 +887,7 @@ def reporting_node(state: PipelineState) -> Dict[str, Any]:
         }
         report_data = {"metrics": metrics}
 
-        # === Call your reporting module directly (no flexible wrapper needed) ===
+        # Generate the HTML report under the run_dir/reports
         report_html_path = generate_report(
             reports_dir=Path(run_dir) / "reports",
             plots_dir=Path(run_dir) / "plots",
@@ -866,11 +899,15 @@ def reporting_node(state: PipelineState) -> Dict[str, Any]:
             args=args,
         )
 
-        # Mirror "latest" into top-level reports dir for convenience
-        final_html = _mirror(Path(report_html_path), reports_dir)
+        # Mirror latest into top-level 'reports' if local enabled
+        final_html = _mirror(Path(report_html_path), reports_dir, skip=no_local)
         state["report_path"] = str(final_html) if final_html else str(report_html_path)
         logger.info("Report ready: %s", state["report_path"])
 
+        # Mirror to S3
+        if s3_base and state.get("report_path"):
+            s3_report_uri = f"{s3_base}/reports/{Path(state['report_path']).name}"
+            _mirror_file_to_s3(Path(state["report_path"]), s3_report_uri, storage_options=_s3_storage_options_from_cfg(state.get("cfg")))
     except Exception as e:
         state.setdefault("errors", []).append(f"Reporting failed: {e}")
         logger.exception("Reporting failed")

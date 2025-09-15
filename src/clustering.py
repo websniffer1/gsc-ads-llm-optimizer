@@ -3,7 +3,7 @@ import logging
 import warnings
 from collections import Counter
 from pathlib import Path
-from typing import Tuple, Optional
+from typing import Tuple, Optional, Union
 
 import numpy as np
 import pandas as pd
@@ -22,11 +22,11 @@ def _get_kmeans(n_clusters: int, seed: int = 42, n_init: str | int = "auto"):
         return KMeans(n_clusters=n_clusters, random_state=seed, n_init=10)
 
 
-def _read_any(p: Path) -> pd.DataFrame:
-    p = Path(p)
-    if p.suffix.lower() == ".parquet":
-        return pd.read_parquet(p)
-    return pd.read_csv(p)
+def _read_any(p: Union[str, Path]) -> pd.DataFrame:
+    p_str = str(p)
+    if p_str.lower().endswith(".parquet"):
+        return pd.read_parquet(p_str)
+    return pd.read_csv(p_str)
 
 
 def _embedding_matrix(df: pd.DataFrame) -> Tuple[np.ndarray, list[str]]:
@@ -123,10 +123,11 @@ def _cluster_queries(df: pd.DataFrame, n_clusters: int, seed: int) -> Tuple[pd.D
 
 def run_clustering_pipeline(
     *,
-    embeddings_path: Path,
+    embeddings_path: Union[str, Path],
     force_k: Optional[int] = None,
     seed: int = 42,
     save_plots_dir: Optional[str] = None,
+    dest_uri_base: Optional[str] = None,
 ) -> Tuple[pd.DataFrame, Optional[int]]:
     """
     Orchestrated clustering entrypoint expected by pipeline_nodes.py.
@@ -134,10 +135,10 @@ def run_clustering_pipeline(
     Returns:
         clusters_df, optimal_k
     """
-    if not embeddings_path or not Path(embeddings_path).exists():
-        raise FileNotFoundError(f"embeddings_path not found: {embeddings_path}")
+    if not embeddings_path:
+        raise FileNotFoundError(f"embeddings_path not provided")
 
-    df = _read_any(Path(embeddings_path))
+    df = _read_any(embeddings_path)
     X, _ = _embedding_matrix(df)
 
     if force_k:
@@ -152,13 +153,17 @@ def run_clustering_pipeline(
 
     clusters_df, centroids_df = _cluster_queries(df, optimal_k, seed=seed)
 
-    # Save centroids alongside embeddings file (same folder), purely as a convenience artifact
-    centroids_path = Path(embeddings_path).parent / "cluster_centroids.parquet"
-    try:
-        centroids_df.to_parquet(centroids_path, index=False)
-    except Exception:
-        # safe fallback
-        centroids_df.to_csv(centroids_path.with_suffix(".csv"), index=False)
+    # Persist artifacts to S3 if requested
+    if dest_uri_base:
+        base = dest_uri_base.rstrip("/")
+        assign_uri    = f"{base}/output/clusters.parquet"
+        centroids_uri = f"{base}/output/cluster_centroids.parquet"
+        try:
+            clusters_df.to_parquet(assign_uri, index=False)
+            centroids_df.to_parquet(centroids_uri, index=False)
+            logger.info("Cluster artifacts saved to S3: %s , %s", assign_uri, centroids_uri)
+        except Exception as e:
+            logger.warning("Failed to save cluster artifacts to S3: %s", e)
 
     # Log cluster sizes
     counts = dict(Counter(clusters_df["cluster_id"]))

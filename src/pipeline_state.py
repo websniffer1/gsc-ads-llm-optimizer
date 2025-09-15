@@ -29,6 +29,10 @@ class PipelineState(TypedDict, total=False):
     logs_dir: str
     run_dir: str
 
+        # Storage
+    s3_base_uri: Optional[str]     
+    no_local_output: Optional[bool]  # (optional toggle)
+
     # Artifacts: prefer file paths over DataFrames to keep state serializable
     raw_path: Optional[str]                 # <-- add (used by nodes)
     df_raw_path: Optional[str]              # legacy; still allowed
