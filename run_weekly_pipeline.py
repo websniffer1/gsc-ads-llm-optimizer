@@ -43,6 +43,7 @@ import signal
 from email.message import EmailMessage
 from pathlib import Path
 from datetime import datetime
+from src.business_rules import write_business_rules_md
 
 import numpy as np
 import pandas as pd  # NEW: used for auto-skip clustering triggers
@@ -56,6 +57,8 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from src.email_utils import send_email_smtp
 from src.pipeline_state import PipelineState
 from src.pipeline_nodes import (
+    _mirror,
+    _s3_base_from_state,
     setup_node,
     extract_node,
     embed_node,
@@ -683,6 +686,22 @@ def main():
 
     }
 
+    # Generate business_rules.md (save under run_dir/output)
+    try:
+        out_dir = Path(init_state["output_dir"])
+        br_path = write_business_rules_md(init_state["args"], out_dir, _git_sha())
+
+        # Mirror into top-level output (if local is enabled)
+        _, no_local2, _ = _s3_base_from_state(init_state)
+        _mirror(Path(br_path), out_dir, skip=no_local2)
+
+        # Save path into state for downstream use
+        init_state["business_rules_path"] = str(br_path)
+        logging.getLogger(__name__).info("Business rules written to %s", br_path)
+    except Exception as e:
+        logging.getLogger(__name__).warning("Failed to write business_rules.md: %s", e)
+
+
     # REQUIRED with SqliteSaver
     config = {"configurable": {"thread_id": run_id, "checkpoint_ns": "weekly"}}
 
@@ -875,6 +894,7 @@ def main():
                     Path(init_state["output_dir"]) / "llm_ad_recommendations.csv",
                     Path(init_state["output_dir"]) / "performance_flags.csv",
                     Path(init_state["output_dir"]) / "cluster_performance_summary.parquet",
+                    init_state.get("business_rules_path"),
                 ]:
                     if _maybe_attach(candidate):
                         attach_paths.append(Path(candidate))
@@ -918,6 +938,7 @@ def main():
                 <h2>Weekly Ads Optimization — {week_id}</h2>
                 <p><b>Status:</b> {status}</p>
                 {public_link_html}
+                <p><b>Business Rules:</b> See attached <code>business_rules.md</code></p>
                 {exec_html}
                 {html_report or "<p><em>No HTML report found.</em></p>"}
                 {error_tail_html}

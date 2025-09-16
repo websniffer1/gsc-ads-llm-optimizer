@@ -23,6 +23,7 @@ from src.reporting import (
     create_cluster_summary_data,
 )
 from src.llm_generate_ads import generate_ads_for_clusters
+from src.vector_store import VectorStoreManager
 
 logger = logging.getLogger(__name__)
 
@@ -545,6 +546,49 @@ def embed_node(state: PipelineState) -> Dict[str, Any]:
     except Exception as e:
         state.setdefault("errors", []).append(f"Embedding failed: {e}")
         logger.exception("Embedding failed")
+
+         # === Build/load vector store (optional) ===
+    try:
+        # Where we keep the FAISS index + sidecars locally
+        vs_dir = Path(state.get("output_dir") or "output") / "vector_store"
+        vs_dir.mkdir(parents=True, exist_ok=True)
+        vs_index_path = vs_dir / "index"  # will create: index.index, index.meta.json, index.dim.json
+
+        s3_base, no_local, storage_options = _s3_base_from_state(state)
+        # We’ll mirror to: {s3_base}/vector_store/*
+        s3_vs_base = f"{s3_base}/vector_store" if s3_base else None
+
+        build_flag  = bool(args.get("build_vector_store", False))
+        force_flag  = bool(args.get("force_rebuild_vector", False))
+
+        # If we want to build (or rebuild) the vector store, load the embeddings table and build
+        if build_flag or force_flag:
+            emb_path = state.get("embedding_path")
+            df_emb = _read_df_any(emb_path, storage_options=storage_options)
+            if df_emb is not None and not df_emb.empty:
+                vsm = VectorStoreManager(vs_index_path)
+                built = vsm.build(df_emb)  # infers embedding matrix; writes to disk
+                if built:
+                    state["vector_store_path"] = str(vs_index_path)
+                    # Mirror to S3 (index + two sidecars)
+                    if s3_vs_base:
+                        _mirror_file_to_s3(vs_index_path.with_suffix(".index"), f"{s3_vs_base}/index.index",
+                                           storage_options=storage_options)
+                        _mirror_file_to_s3(vs_index_path.with_suffix(".meta.json"), f"{s3_vs_base}/index.meta.json",
+                                           storage_options=storage_options)
+                        _mirror_file_to_s3(vs_index_path.with_suffix(".dim.json"),  f"{s3_vs_base}/index.dim.json",
+                                           storage_options=storage_options)
+            else:
+                logger.warning("Vector store build skipped: embeddings table is empty or unreadable.")
+        else:
+            # Not building: try to load if it already exists locally (e.g., warmed from a previous run)
+            vsm = VectorStoreManager(vs_index_path)
+            if vsm.load():
+                state["vector_store_path"] = str(vs_index_path)
+            else:
+                state.setdefault("vector_store_path", None)
+    except Exception as e:
+        logger.warning("Vector store step skipped due to error: %s", e)
     return state
 
 
@@ -983,7 +1027,17 @@ def reporting_node(state: PipelineState) -> Dict[str, Any]:
         }
         report_data = {"metrics": metrics}
 
-        # Generate the HTML report under the run_dir/reports
+        # Try to load vector store if present
+        vstore = None
+        try:
+            vs_path = state.get("vector_store_path")
+            if vs_path:
+                _vsm = VectorStoreManager(Path(vs_path))
+                if _vsm.load():
+                    vstore = _vsm
+        except Exception:
+            vstore = None
+
         report_html_path = generate_report(
             reports_dir=Path(run_dir) / "reports",
             plots_dir=Path(run_dir) / "plots",
@@ -991,9 +1045,10 @@ def reporting_node(state: PipelineState) -> Dict[str, Any]:
             performance_df=perf_df,
             ads_df=ads_df,
             cluster_data=cluster_data_dict,
-            vector_store=None,
+            vector_store=vstore,  # now available for semantic examples/links
             args=args,
         )
+
 
         # Mirror latest into top-level 'reports' if local enabled
         final_html = _mirror(Path(report_html_path), reports_dir, skip=no_local)
