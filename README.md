@@ -141,7 +141,7 @@ graph TD
   - Attached as `business_rules.md`
   - Provides auditable documentation of the business logic for that run
 
-Example: `logs/run_20250915_090000/reports/business_rules.md`
+Example: `output/business_rules.md`
 
 ## Project Milestones / Ticket Mapping
 
