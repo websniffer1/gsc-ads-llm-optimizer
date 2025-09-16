@@ -170,16 +170,16 @@ Example: `output/business_rules.md`
 - Handle API errors & retries
 - Test LLM on sample queries
 - Optimize prompt engineering for ecommerce
-
-### In Progress
+- Weekly report template
+- Report delivery via email/dashboard
 - Semantic similarity clustering
+- Automated generation system
 - Cluster-level performance evaluation
 - Ad group recommendation engine logic
+
+### In Progress
 - Validate with test campaigns
-- Weekly report template
-- Automated generation system
 - Include LLM explanations in report
-- Report delivery via email/dashboard
 - Final testing with live performance data
 
 ## Getting Started
