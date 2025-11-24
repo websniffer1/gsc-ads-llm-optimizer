@@ -1,9 +1,10 @@
 # src/pipeline_state.py
 from __future__ import annotations
-from typing import TypedDict, Any, Dict, Optional, List
+from typing import TypedDict, Any, Dict, Optional, List, Annotated
 from argparse import Namespace
 from types import SimpleNamespace
-import pandas as pd  # Optional: avoid putting actual DataFrames into state at runtime
+from operator import add  # <-- ADD THIS for list reducers
+import pandas as pd
 
 def get_arg(args, key, default=None):
     if isinstance(args, dict):
@@ -29,18 +30,23 @@ class PipelineState(TypedDict, total=False):
     logs_dir: str
     run_dir: str
 
-        # Storage
+    # Storage
     s3_base_uri: Optional[str]     
-    no_local_output: Optional[bool]  # (optional toggle)
+    no_local_output: Optional[bool]
+    s3_base: Optional[str]  # <-- ADD THIS (used in your nodes)
+    s3_latest: Optional[str]  # <-- ADD THIS (used in your nodes)
 
     # Artifacts: prefer file paths over DataFrames to keep state serializable
-    raw_path: Optional[str]                 # <-- add (used by nodes)
-    df_raw_path: Optional[str]              # legacy; still allowed
+    raw_path: Optional[str]
+    df_raw_path: Optional[str]
     embedding_path: Optional[str]
     cluster_path: Optional[str]
     perf_summary_path: Optional[str]
     report_path: Optional[str]
     ads_path: Optional[str]
+    ads_csv_path: Optional[str]  # <-- ADD THIS (used in reporting_node)
+    vector_store_path: Optional[str]  # <-- ADD THIS (used in reporting_node)
+    business_rules_path: Optional[str]  # <-- ADD THIS (used in main)
 
     # (Avoid putting DataFrames into state; but keep optional keys for legacy compatibility)
     df_raw: Optional[pd.DataFrame]
@@ -62,7 +68,15 @@ class PipelineState(TypedDict, total=False):
     n_ads_rejected: Optional[int]
 
     # External connections
-    conn: Any  # e.g., Snowflake connection or None
+    conn: Any
 
-    # Errors
-    errors: List[str]
+    # Errors (use Annotated with add to append instead of replace)
+    errors: Annotated[List[str], add]
+
+    # ===== EMAIL & ATTACHMENTS ===== 
+    # These are CRITICAL for email functionality
+    email_attachments: Annotated[List[str], add]  # <-- ADD THIS (list of file paths)
+    email: Optional[Dict[str, Any]]  # <-- ADD THIS (email metadata/config)
+    
+    # Clustering decision metadata (used in auto-skip logic)
+    clustering_decision: Optional[Dict[str, Any]]  # <-- ADD THIS

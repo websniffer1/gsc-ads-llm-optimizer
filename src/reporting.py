@@ -182,18 +182,8 @@ def _get_html_report_template() -> str:
             .warning { background-color: #fff3cd; padding: 10px; border-left: 4px solid #ffc107; margin-bottom: 20px; }
             .data-source { background-color: #e8f4f8; padding: 10px; border-radius: 5px; margin-top: 10px; }
             .visualization-container { text-align: center; margin: 30px 0; }
-            .btn { display: inline-block; padding: 8px 16px; background-color: #3498db; color: white; text-decoration: none; border-radius: 4px; font-weight: bold; margin-right: 10px; }
-            .btn:hover { background-color: #2980b9; }
-            .btn-secondary { background-color: #95a5a6; }
-            .btn-secondary:hover { background-color: #7f8c8d; }
-            .action-links { margin: 20px 0; }
-            .action-box { background-color: #f0f9ff; padding: 15px; border: 1px solid #d0e8f2; border-radius: 5px; margin: 20px 0; }
-            .highlight { color: #e74c3c; font-weight: bold; }
-            .similar-queries { font-size: 12px; color: #666; margin-top: 4px; }
-            
             @media print {
                 body { margin: 0; font-size: 12pt; }
-                .action-links, .btn { display: none; }
                 a { text-decoration: none; color: #333; }
                 .visualization-container img { max-width: 100%; page-break-inside: avoid; }
                 table { page-break-inside: avoid; }
@@ -267,13 +257,6 @@ def _get_html_report_template() -> str:
             <li>Monitor performance of new ads over the next week.</li>
             <li>{{clustering_flag}}</li>
         </ul>
-
-        <div class="action-links">
-            {{csv_link_html}}
-            {{enriched_link_html}}
-            {{underperf_link_html}}
-            {{download_report_html}}
-        </div>
 
         <div class="data-source">
             <p>Report generated automatically on {{generation_timestamp}}</p>
@@ -492,7 +475,7 @@ def _build_underperformers_section(
 
     small = small.drop_duplicates()
 
-    # Save CSV & render HTML
+    # Save CSV (still generated for ops), but we do NOT link to it in the HTML
     csv_path = output_dir / "underperforming_clusters.csv"
     try:
         csv_path.parent.mkdir(parents=True, exist_ok=True)
@@ -651,7 +634,7 @@ def generate_report(
                     or "Ad Recommendation"
                 )
 
-                # updated per your note: use descriptions_full if available
+                # keep legacy field for template compatibility
                 description = html.escape(str(row.get("descriptions_full") or row.get("description") or ""))
 
                 brand = html.escape(str(row.get("brand_code", "unknown")))
@@ -689,8 +672,7 @@ def generate_report(
         logger.error(f"Error generating ad recommendations: {e}", exc_info=True)
         ad_recs_html = "<div class='ad-recommendation'><p>Error generating ad recommendations</p></div>"
 
-    # 4) Underperforming clusters section
-    # Resolve output/run directories for artifact loading and CSV writing
+    # 4) Underperforming clusters section (still generated, but no download buttons)
     out_dir = reports_dir.parent / "output"
     run_dir = None
     if isinstance(args, dict):
@@ -705,12 +687,11 @@ def generate_report(
     alpha = 0.05 if not isinstance(args, dict) else float(args.get("alpha", 0.05))
 
     underperf_html = "<p><em>Underperformers not requested.</em></p>"
-    underperf_csv_path = None
 
     if include_bad:
         try:
             out_dir.mkdir(parents=True, exist_ok=True)
-            underperf_html, underperf_csv_path = _build_underperformers_section(
+            underperf_html, _ = _build_underperformers_section(
                 output_dir=out_dir,
                 run_dir=run_dir,
                 top_n=bad_top_n,
@@ -760,6 +741,7 @@ def generate_report(
     html_doc = html_doc.replace("{{optimal_k}}", str(optimal_k if optimal_k not in (None, "", "nan") else "N/A"))
 
     # Plots
+    timestamp = datetime.now().strftime("%Y%m%d")
     html_doc = html_doc.replace("{{ctr_plot}}", f"../plots/ctr_distribution_{timestamp}.png")
     html_doc = html_doc.replace("{{roas_plot}}", f"../plots/roas_distribution_{timestamp}.png")
     html_doc = html_doc.replace("{{brand_comparison_plot}}", f"../plots/brand_performance_{timestamp}.png")
@@ -775,7 +757,7 @@ def generate_report(
     html_doc = html_doc.replace("{{data_source}}", html.escape(str(data_source)))
     html_doc = html_doc.replace("{{data_updated}}", html.escape(str(data_updated)))
 
-    # Clustering flag: accept provided; otherwise infer from unique_clusters
+    # Clustering flag
     clustering_applied = bool(metrics.get("clustering_applied"))
     if not clustering_applied:
         clustering_applied = (unique_clusters or 0) > 1
@@ -784,28 +766,7 @@ def generate_report(
         "Clustering applied" if clustering_applied else "Clustering not applied"
     )
 
-    # Optional links and download buttons
-    csv_link = metrics.get("csv_link")
-    enriched_link = metrics.get("enriched_link")
-
-    # Add underperformers button if CSV exists
-    underperf_link_html = ""
-    if underperf_csv_path and underperf_csv_path.exists():
-        # the report sits in reports/, so relative link to ../output/...
-        underperf_link_html = f'<a href="../output/{html.escape(underperf_csv_path.name)}" class="btn btn-secondary" target="_blank">Download Underperformers CSV</a>'
-
-    download_report_html = """
-        <a href="#" class="btn" onclick="window.print(); return false;">Download Report as PDF</a>
-        <a href="../output/llm_ad_recommendations.csv" class="btn btn-secondary" target="_blank">Download Full Report</a>
-    """
-
-    html_doc = html_doc.replace("{{csv_link_html}}",
-        f'<a href="{html.escape(csv_link)}" class="btn" target="_blank">Download All Ad Recommendations (CSV)</a>' if csv_link else "")
-    html_doc = html_doc.replace("{{enriched_link_html}}",
-        f'<a href="{html.escape(enriched_link)}" class="btn btn-secondary" target="_blank">View Enriched Cluster Data</a>' if enriched_link else "")
-    html_doc = html_doc.replace("{{underperf_link_html}}", underperf_link_html)
-    html_doc = html_doc.replace("{{download_report_html}}", download_report_html)
-
+    # Remove any optional/link placeholders (no buttons)
     html_doc = html_doc.replace("{{generation_timestamp}}", now.strftime("%Y-%m-%d %H:%M"))
 
     with open(report_html_path, "w", encoding="utf-8") as f:
