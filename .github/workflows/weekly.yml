@@ -44,6 +44,30 @@ jobs:
         if: ${{ github.event_name != 'schedule' || steps.gate.outputs.should_run == 'true' }}
         uses: actions/checkout@v4
 
+      - name: Free up disk space
+        if: ${{ github.event_name != 'schedule' || steps.gate.outputs.should_run == 'true' }}
+        run: |
+          echo "=== Disk space before cleanup ==="
+          df -h
+          echo ""
+          echo "=== Removing unused packages ==="
+          
+          # Remove large unused packages (frees ~14GB)
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /opt/ghc
+          sudo rm -rf /opt/hostedtoolcache/CodeQL
+          
+          # Clean apt cache
+          sudo apt-get clean
+          
+          # Clean docker if needed
+          docker system prune -af || true
+          
+          echo ""
+          echo "=== Disk space after cleanup ==="
+          df -h
+
       - name: Set up Python
         if: ${{ github.event_name != 'schedule' || steps.gate.outputs.should_run == 'true' }}
         uses: actions/setup-python@v5
@@ -71,6 +95,13 @@ jobs:
             pip install -r requirements.txt
           fi
           pip install "s3fs>=2024.3.1" "pyarrow>=15"
+          
+          # Clean pip cache to free space
+          pip cache purge
+          
+          echo ""
+          echo "=== Disk space after pip install ==="
+          df -h
 
       - name: Verify S3 access
         if: ${{ github.event_name != 'schedule' || steps.gate.outputs.should_run == 'true' }}
@@ -110,6 +141,12 @@ jobs:
           ADGEN_LLM_TIMEOUT: "10"
         run: |
           set -e
+          
+          # Check space before starting
+          echo "=== Disk space before pipeline ==="
+          df -h
+          echo ""
+          
           python run_weekly_pipeline.py \
             --since-days 90 \
             --brands 1md lc tru ee \
@@ -129,6 +166,14 @@ jobs:
             --test-type prop \
             --auto-skip-clustering \
             --lock-timeout-sec 5 || code=$?
+          
+          # Check space after pipeline
+          echo ""
+          echo "=== Disk space after pipeline ==="
+          df -h
+          echo ""
+          echo "=== Output directory sizes ==="
+          du -sh output/ reports/ logs/ 2>/dev/null || true
 
           # Treat PARTIAL (exit 2) as success for CI; fail on 1
           if [ "${code:-0}" -eq 2 ]; then
@@ -138,16 +183,31 @@ jobs:
             exit "${code}"
           fi
 
+      - name: Compress outputs before upload
+        if: ${{ github.event_name != 'schedule' || steps.gate.outputs.should_run == 'true' }}
+        run: |
+          echo "=== Compressing outputs ==="
+          tar -czf weekly-output.tar.gz \
+            output/ \
+            reports/ \
+            logs/**/summary.json \
+            logs/**/manifest.json \
+            logs/*.log \
+            2>/dev/null || true
+          
+          echo ""
+          echo "=== Compressed archive size ==="
+          ls -lh weekly-output.tar.gz || echo "No archive created"
+          
+          echo ""
+          echo "=== Final disk space ==="
+          df -h
+
       - name: Upload artifacts (reports, outputs, logs, summary)
         if: ${{ github.event_name != 'schedule' || steps.gate.outputs.should_run == 'true' }}
         uses: actions/upload-artifact@v4
         with:
           name: weekly-output
-          path: |
-            output/**
-            reports/**
-            logs/**/summary.json
-            logs/**/manifest.json
-            logs/*.log
+          path: weekly-output.tar.gz
           if-no-files-found: ignore
           retention-days: 21
