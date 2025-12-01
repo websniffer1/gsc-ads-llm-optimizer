@@ -778,6 +778,9 @@ def ad_generation_node(state: PipelineState) -> Dict[str, Any]:
     # ---- NEW: initialize so later references are safe even if generation fails
     ads_df = pd.DataFrame()
     rejected_df = pd.DataFrame()
+    lcsv = None
+    scsv = None
+
 
     try:
         cluster_summary_path = state.get("perf_summary_path")
