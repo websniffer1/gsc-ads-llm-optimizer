@@ -1,213 +1,213 @@
-name: Weekly Ads Pipeline
+# name: Weekly Ads Pipeline
 
-on:
-  schedule:
-    # 09:00 PT = 16:00 UTC during PDT (summer)
-    - cron: '0 16 * * 1'
-    # 09:00 PT = 17:00 UTC during PST (winter)
-    - cron: '0 17 * * 1'
-  workflow_dispatch:
+# on:
+#   schedule:
+#     # 09:00 PT = 16:00 UTC during PDT (summer)
+#     - cron: '0 16 * * 1'
+#     # 09:00 PT = 17:00 UTC during PST (winter)
+#     - cron: '0 17 * * 1'
+#   workflow_dispatch:
 
-permissions:
-  contents: read
+# permissions:
+#   contents: read
 
-concurrency:
-  group: weekly-ads
-  cancel-in-progress: false
+# concurrency:
+#   group: weekly-ads
+#   cancel-in-progress: false
 
-jobs:
-  run:
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    env:
-      # S3 config
-      S3_BASE_URI: ${{ secrets.S3_BASE_URI }}      # e.g. s3://snowfstage/gsc-ads-llm-optimizer
-      AWS_REGION:  ${{ secrets.AWS_REGION }}       # e.g. us-east-1
-      PREFER_S3_EMBEDDINGS: "1"                    # prefer S3 embeddings in pipeline
+# jobs:
+#   run:
+#     runs-on: ubuntu-latest
+#     timeout-minutes: 120
+#     env:
+#       # S3 config
+#       S3_BASE_URI: ${{ secrets.S3_BASE_URI }}      # e.g. s3://snowfstage/gsc-ads-llm-optimizer
+#       AWS_REGION:  ${{ secrets.AWS_REGION }}       # e.g. us-east-1
+#       PREFER_S3_EMBEDDINGS: "1"                    # prefer S3 embeddings in pipeline
 
-    steps:
-      # Gate only for scheduled runs; manual workflow_dispatch bypasses
-      - name: Time gate — run only at 09:00 America/Los_Angeles
-        if: ${{ github.event_name == 'schedule' }}
-        id: gate
-        run: |
-          NOW_LOCAL="$(TZ=America/Los_Angeles date '+%Y-%m-%d %H:%M %Z')"
-          HOUR_PT="$(TZ=America/Los_Angeles date +%H)"
-          echo "Now in LA: $NOW_LOCAL"
-          if [ "$HOUR_PT" = "09" ]; then
-            echo "should_run=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "should_run=false" >> "$GITHUB_OUTPUT"
-          fi
+#     steps:
+#       # Gate only for scheduled runs; manual workflow_dispatch bypasses
+#       - name: Time gate — run only at 09:00 America/Los_Angeles
+#         if: ${{ github.event_name == 'schedule' }}
+#         id: gate
+#         run: |
+#           NOW_LOCAL="$(TZ=America/Los_Angeles date '+%Y-%m-%d %H:%M %Z')"
+#           HOUR_PT="$(TZ=America/Los_Angeles date +%H)"
+#           echo "Now in LA: $NOW_LOCAL"
+#           if [ "$HOUR_PT" = "09" ]; then
+#             echo "should_run=true" >> "$GITHUB_OUTPUT"
+#           else
+#             echo "should_run=false" >> "$GITHUB_OUTPUT"
+#           fi
 
-      - name: Check out repo
-        if: ${{ github.event_name != 'schedule' || steps.gate.outputs.should_run == 'true' }}
-        uses: actions/checkout@v4
+#       - name: Check out repo
+#         if: ${{ github.event_name != 'schedule' || steps.gate.outputs.should_run == 'true' }}
+#         uses: actions/checkout@v4
 
-      - name: Free up disk space
-        if: ${{ github.event_name != 'schedule' || steps.gate.outputs.should_run == 'true' }}
-        run: |
-          echo "=== Disk space before cleanup ==="
-          df -h
-          echo ""
-          echo "=== Removing unused packages ==="
+#       - name: Free up disk space
+#         if: ${{ github.event_name != 'schedule' || steps.gate.outputs.should_run == 'true' }}
+#         run: |
+#           echo "=== Disk space before cleanup ==="
+#           df -h
+#           echo ""
+#           echo "=== Removing unused packages ==="
           
-          # Remove large unused packages (frees ~14GB)
-          sudo rm -rf /usr/share/dotnet
-          sudo rm -rf /usr/local/lib/android
-          sudo rm -rf /opt/ghc
-          sudo rm -rf /opt/hostedtoolcache/CodeQL
+#           # Remove large unused packages (frees ~14GB)
+#           sudo rm -rf /usr/share/dotnet
+#           sudo rm -rf /usr/local/lib/android
+#           sudo rm -rf /opt/ghc
+#           sudo rm -rf /opt/hostedtoolcache/CodeQL
           
-          # Clean apt cache
-          sudo apt-get clean
+#           # Clean apt cache
+#           sudo apt-get clean
           
-          # Clean docker if needed
-          docker system prune -af || true
+#           # Clean docker if needed
+#           docker system prune -af || true
           
-          echo ""
-          echo "=== Disk space after cleanup ==="
-          df -h
+#           echo ""
+#           echo "=== Disk space after cleanup ==="
+#           df -h
 
-      - name: Set up Python
-        if: ${{ github.event_name != 'schedule' || steps.gate.outputs.should_run == 'true' }}
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.10'
-          cache: 'pip'
+#       - name: Set up Python
+#         if: ${{ github.event_name != 'schedule' || steps.gate.outputs.should_run == 'true' }}
+#         uses: actions/setup-python@v5
+#         with:
+#           python-version: '3.10'
+#           cache: 'pip'
 
-      # Configure AWS using access keys stored in Secrets (no OIDC)
-      - name: Configure AWS credentials
-        if: ${{ github.event_name != 'schedule' || steps.gate.outputs.should_run == 'true' }}
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-region:            ${{ env.AWS_REGION }}
-          # aws-session-token:   ${{ secrets.AWS_SESSION_TOKEN }}  # uncomment if you use STS
+#       # Configure AWS using access keys stored in Secrets (no OIDC)
+#       - name: Configure AWS credentials
+#         if: ${{ github.event_name != 'schedule' || steps.gate.outputs.should_run == 'true' }}
+#         uses: aws-actions/configure-aws-credentials@v4
+#         with:
+#           aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+#           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+#           aws-region:            ${{ env.AWS_REGION }}
+#           # aws-session-token:   ${{ secrets.AWS_SESSION_TOKEN }}  # uncomment if you use STS
 
-      - name: Install runtime deps
-        if: ${{ github.event_name != 'schedule' || steps.gate.outputs.should_run == 'true' }}
-        run: |
-          python -m pip install --upgrade pip
-          if [ -f requirements-app.txt ]; then
-            pip install -r requirements-app.txt
-          else
-            pip install -r requirements.txt
-          fi
-          pip install "s3fs>=2024.3.1" "pyarrow>=15"
+#       - name: Install runtime deps
+#         if: ${{ github.event_name != 'schedule' || steps.gate.outputs.should_run == 'true' }}
+#         run: |
+#           python -m pip install --upgrade pip
+#           if [ -f requirements-app.txt ]; then
+#             pip install -r requirements-app.txt
+#           else
+#             pip install -r requirements.txt
+#           fi
+#           pip install "s3fs>=2024.3.1" "pyarrow>=15"
           
-          # Clean pip cache to free space
-          pip cache purge
+#           # Clean pip cache to free space
+#           pip cache purge
           
-          echo ""
-          echo "=== Disk space after pip install ==="
-          df -h
+#           echo ""
+#           echo "=== Disk space after pip install ==="
+#           df -h
 
-      - name: Verify S3 access
-        if: ${{ github.event_name != 'schedule' || steps.gate.outputs.should_run == 'true' }}
-        run: |
-          echo "S3_BASE_URI=$S3_BASE_URI"
-          aws sts get-caller-identity
-          aws s3 ls "$S3_BASE_URI" || true
-          aws s3 ls "$S3_BASE_URI/output" || true
+#       - name: Verify S3 access
+#         if: ${{ github.event_name != 'schedule' || steps.gate.outputs.should_run == 'true' }}
+#         run: |
+#           echo "S3_BASE_URI=$S3_BASE_URI"
+#           aws sts get-caller-identity
+#           aws s3 ls "$S3_BASE_URI" || true
+#           aws s3 ls "$S3_BASE_URI/output" || true
 
-      - name: Run weekly pipeline (map secrets -> CLI/env)
-        if: ${{ github.event_name != 'schedule' || steps.gate.outputs.should_run == 'true' }}
-        env:
-          # Snowflake
-          SNOWFLAKE_USER: ${{ secrets.SNOWFLAKE_USER }}
-          SNOWFLAKE_PASSWORD: ${{ secrets.SNOWFLAKE_PASSWORD }}
-          SNOWFLAKE_ACCOUNT: ${{ secrets.SNOWFLAKE_ACCOUNT }}
-          SNOWFLAKE_WAREHOUSE: ${{ secrets.SNOWFLAKE_WAREHOUSE }}
-          SNOWFLAKE_DATABASE: ${{ secrets.SNOWFLAKE_DATABASE }}
-          SNOWFLAKE_SCHEMA: ${{ secrets.SNOWFLAKE_SCHEMA }}
+#       - name: Run weekly pipeline (map secrets -> CLI/env)
+#         if: ${{ github.event_name != 'schedule' || steps.gate.outputs.should_run == 'true' }}
+#         env:
+#           # Snowflake
+#           SNOWFLAKE_USER: ${{ secrets.SNOWFLAKE_USER }}
+#           SNOWFLAKE_PASSWORD: ${{ secrets.SNOWFLAKE_PASSWORD }}
+#           SNOWFLAKE_ACCOUNT: ${{ secrets.SNOWFLAKE_ACCOUNT }}
+#           SNOWFLAKE_WAREHOUSE: ${{ secrets.SNOWFLAKE_WAREHOUSE }}
+#           SNOWFLAKE_DATABASE: ${{ secrets.SNOWFLAKE_DATABASE }}
+#           SNOWFLAKE_SCHEMA: ${{ secrets.SNOWFLAKE_SCHEMA }}
 
-          # Email / LLM / misc envs
-          SMTP_HOST: ${{ secrets.SMTP_HOST }}
-          SMTP_USER: ${{ secrets.SMTP_USER }}
-          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}   # used by --smtp-pass-env SMTP_PASSWORD
-          CLAUDE_API_KEY: ${{ secrets.CLAUDE_API_KEY }}
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+#           # Email / LLM / misc envs
+#           SMTP_HOST: ${{ secrets.SMTP_HOST }}
+#           SMTP_USER: ${{ secrets.SMTP_USER }}
+#           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}   # used by --smtp-pass-env SMTP_PASSWORD
+#           CLAUDE_API_KEY: ${{ secrets.CLAUDE_API_KEY }}
+#           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
 
-          # S3 envs used by the app
-          S3_BASE_URI: ${{ env.S3_BASE_URI }}
-          AWS_REGION:  ${{ env.AWS_REGION }}
-          PREFER_S3_EMBEDDINGS: ${{ env.PREFER_S3_EMBEDDINGS }}
+#           # S3 envs used by the app
+#           S3_BASE_URI: ${{ env.S3_BASE_URI }}
+#           AWS_REGION:  ${{ env.AWS_REGION }}
+#           PREFER_S3_EMBEDDINGS: ${{ env.PREFER_S3_EMBEDDINGS }}
 
-          # Optional: keep artifacts under workspace
-          OUTPUT_ROOT: ${{ github.workspace }}
-          # AdGen safety (avoid hangs)
-          ADGEN_LLM: "on"
-          ADGEN_LLM_TIMEOUT: "10"
-        run: |
-          set -e
+#           # Optional: keep artifacts under workspace
+#           OUTPUT_ROOT: ${{ github.workspace }}
+#           # AdGen safety (avoid hangs)
+#           ADGEN_LLM: "on"
+#           ADGEN_LLM_TIMEOUT: "10"
+#         run: |
+#           set -e
           
-          # Check space before starting
-          echo "=== Disk space before pipeline ==="
-          df -h
-          echo ""
+#           # Check space before starting
+#           echo "=== Disk space before pipeline ==="
+#           df -h
+#           echo ""
           
-          python run_weekly_pipeline.py \
-            --since-days 90 \
-            --brands 1md lc tru ee \
-            --sources ads \
-            --output-root "$OUTPUT_ROOT" \
-            --email-to "emmanuel.okafor@scale.tech" \
-            --email-from "$SMTP_USER" \
-            --smtp-host "$SMTP_HOST" \
-            --smtp-port 587 \
-            --smtp-user "$SMTP_USER" \
-            --smtp-pass-env SMTP_PASSWORD \
-            --email-subject-prefix "[Ads Weekly]" \
-            --cluster-top-n 50 \
-            --max-queries-per-cluster 100 \
-            --min-impr 200 --min-clicks 20 --min-conv 5 \
-            --alpha 0.05 --hist-days 90 --brand-weight 0.5 \
-            --test-type prop \
-            --auto-skip-clustering \
-            --lock-timeout-sec 5 || code=$?
+#           python run_weekly_pipeline.py \
+#             --since-days 90 \
+#             --brands 1md lc tru ee \
+#             --sources ads \
+#             --output-root "$OUTPUT_ROOT" \
+#             --email-to "emmanuel.okafor@scale.tech" \
+#             --email-from "$SMTP_USER" \
+#             --smtp-host "$SMTP_HOST" \
+#             --smtp-port 587 \
+#             --smtp-user "$SMTP_USER" \
+#             --smtp-pass-env SMTP_PASSWORD \
+#             --email-subject-prefix "[Ads Weekly]" \
+#             --cluster-top-n 50 \
+#             --max-queries-per-cluster 100 \
+#             --min-impr 200 --min-clicks 20 --min-conv 5 \
+#             --alpha 0.05 --hist-days 90 --brand-weight 0.5 \
+#             --test-type prop \
+#             --auto-skip-clustering \
+#             --lock-timeout-sec 5 || code=$?
           
-          # Check space after pipeline
-          echo ""
-          echo "=== Disk space after pipeline ==="
-          df -h
-          echo ""
-          echo "=== Output directory sizes ==="
-          du -sh output/ reports/ logs/ 2>/dev/null || true
+#           # Check space after pipeline
+#           echo ""
+#           echo "=== Disk space after pipeline ==="
+#           df -h
+#           echo ""
+#           echo "=== Output directory sizes ==="
+#           du -sh output/ reports/ logs/ 2>/dev/null || true
 
-          # Treat PARTIAL (exit 2) as success for CI; fail on 1
-          if [ "${code:-0}" -eq 2 ]; then
-            echo "Pipeline ended with PARTIAL status (exit 2). Marking as success for CI."
-            exit 0
-          elif [ "${code:-0}" -ne 0 ]; then
-            exit "${code}"
-          fi
+#           # Treat PARTIAL (exit 2) as success for CI; fail on 1
+#           if [ "${code:-0}" -eq 2 ]; then
+#             echo "Pipeline ended with PARTIAL status (exit 2). Marking as success for CI."
+#             exit 0
+#           elif [ "${code:-0}" -ne 0 ]; then
+#             exit "${code}"
+#           fi
 
-      - name: Compress outputs before upload
-        if: ${{ github.event_name != 'schedule' || steps.gate.outputs.should_run == 'true' }}
-        run: |
-          echo "=== Compressing outputs ==="
-          tar -czf weekly-output.tar.gz \
-            output/ \
-            reports/ \
-            logs/**/summary.json \
-            logs/**/manifest.json \
-            logs/*.log \
-            2>/dev/null || true
+#       - name: Compress outputs before upload
+#         if: ${{ github.event_name != 'schedule' || steps.gate.outputs.should_run == 'true' }}
+#         run: |
+#           echo "=== Compressing outputs ==="
+#           tar -czf weekly-output.tar.gz \
+#             output/ \
+#             reports/ \
+#             logs/**/summary.json \
+#             logs/**/manifest.json \
+#             logs/*.log \
+#             2>/dev/null || true
           
-          echo ""
-          echo "=== Compressed archive size ==="
-          ls -lh weekly-output.tar.gz || echo "No archive created"
+#           echo ""
+#           echo "=== Compressed archive size ==="
+#           ls -lh weekly-output.tar.gz || echo "No archive created"
           
-          echo ""
-          echo "=== Final disk space ==="
-          df -h
+#           echo ""
+#           echo "=== Final disk space ==="
+#           df -h
 
-      - name: Upload artifacts (reports, outputs, logs, summary)
-        if: ${{ github.event_name != 'schedule' || steps.gate.outputs.should_run == 'true' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: weekly-output
-          path: weekly-output.tar.gz
-          if-no-files-found: ignore
-          retention-days: 21
+#       - name: Upload artifacts (reports, outputs, logs, summary)
+#         if: ${{ github.event_name != 'schedule' || steps.gate.outputs.should_run == 'true' }}
+#         uses: actions/upload-artifact@v4
+#         with:
+#           name: weekly-output
+#           path: weekly-output.tar.gz
+#           if-no-files-found: ignore
+#           retention-days: 21
